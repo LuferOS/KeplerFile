@@ -76,4 +76,10 @@ pub enum EngineError {
 
     #[error("config path error: {0}")]
     Config(String),
+
+    #[error("credential store error: {0}")]
+    SecretStore(String),
+
+    #[error("AI provider error: {0}")]
+    Ai(String),
 }

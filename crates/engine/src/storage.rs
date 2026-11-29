@@ -17,7 +17,10 @@ impl AppDataPaths {
     pub fn resolve_default() -> Result<Self, EngineError> {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming")))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
             .ok_or_else(|| {
                 EngineError::Config("could not resolve APPDATA directory for KeplerFile".to_owned())
             })?;
@@ -71,7 +74,7 @@ pub fn save_rules_config(path: &Path, config: &RulesConfig) -> Result<(), Engine
     })?;
 
     if let Err(source) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
+        crate::windows_fs::cleanup_internal_temp_file(&temp_path);
         return Err(EngineError::Io {
             context: "replacing rules.json".to_owned(),
             path: path.to_path_buf(),

@@ -16,6 +16,11 @@ notify-debouncer-full.workspace = true
 tokio.workspace = true
 trash.workspace = true
 uuid.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+lopdf.workspace = true
+reqwest.workspace = true
+keyring.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

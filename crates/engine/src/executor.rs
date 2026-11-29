@@ -3,20 +3,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use keplerfile_core::{
-    plan_folder_run, validate_file_safety, DryRunReport, EvaluationContext, FileSnapshot,
-    NormalizedWindowsPath, PlannedAction, PlannedActionKind, RulesConfig, SimulationOptions,
-    WatchedFolder,
+    plan_folder_run, plan_folder_with_ai_proposals, select_files_for_ai, validate_file_safety,
+    DryRunReport, EffectiveOrganization, EvaluationContext, ExclusionEntry, ExclusionMatcher,
+    FileSnapshot, NormalizedWindowsPath, PlannedAction, PlannedActionKind, RulesConfig,
+    SimulationOptions, WatchedFolder,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ai::run_ai_pipeline;
+use crate::content::ContentExtractOptions;
 use crate::echo::EchoSuppressor;
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, HistoryStatus, HistoryStore, NewHistoryEntry};
+use crate::secrets::SecretProvider;
 use crate::windows_fs::{
     copy_file_safely, current_unix_secs, move_file_exact_no_collision, move_file_with_fallback,
-    scan_folder_snapshots, snapshot_file, wait_until_unlocked, RetryPolicy, UnlockOutcome,
+    scan_folder_snapshots_with_options, snapshot_file, wait_until_unlocked, RetryPolicy,
+    UnlockOutcome,
 };
+
+const MAX_EXISTING_SUBFOLDERS_HINT: usize = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockedFileSkipped {
@@ -38,20 +45,66 @@ pub struct BatchUndoReport {
     pub manual_recycle_bin: Vec<HistoryEntry>,
 }
 
+pub fn resolve_content_extract_options(
+    config: &RulesConfig,
+    folder: &WatchedFolder,
+) -> ContentExtractOptions {
+    let org = EffectiveOrganization::resolve(&config.organization, folder);
+    let ai_wants_content = org.uses_ai() && config.ai.enabled && config.ai.send_document_content;
+    ContentExtractOptions {
+        enabled: config.organization.enable_content_scan || ai_wants_content,
+        max_content_scan_mb: config.organization.max_content_scan_mb,
+    }
+}
+
+pub fn collect_existing_subfolders(
+    folder: &WatchedFolder,
+    global_exclusions: &[ExclusionEntry],
+) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(&folder.path) else {
+        return Vec::new();
+    };
+    let matcher = ExclusionMatcher::compile(folder, global_exclusions).ok();
+    let mut names = Vec::new();
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(ref ex) = matcher {
+            let entry_path = entry.path();
+            let rel_path = Path::new(&name);
+            if ex.matches_directory(&entry_path, Some(rel_path)) {
+                continue;
+            }
+        }
+        names.push(name);
+    }
+
+    names.sort_by_key(|a| a.to_ascii_lowercase());
+    names.truncate(MAX_EXISTING_SUBFOLDERS_HINT);
+    names
+}
+
 pub fn run_dry_run_on_disk(
     config: &RulesConfig,
     folder_id: &str,
     utc_offset_secs: i32,
 ) -> Result<DryRunReport, EngineError> {
-    let folder = config
-        .watched_folders
-        .iter()
-        .find(|f| f.id == folder_id)
-        .ok_or_else(|| {
-            EngineError::Config(format!("watched folder '{folder_id}' was not found"))
-        })?;
-
-    let snapshots = scan_folder_snapshots(folder)?;
+    let folder = find_watched_folder(config, folder_id)?;
+    let extract_options = resolve_content_extract_options(config, &folder);
+    let snapshots =
+        scan_folder_snapshots_with_options(&folder, &config.global_exclusions, extract_options)?;
     let context = EvaluationContext {
         now_unix_secs: current_unix_secs(),
         utc_offset_secs,
@@ -59,7 +112,7 @@ pub fn run_dry_run_on_disk(
 
     let report = plan_folder_run(
         config,
-        folder,
+        &folder,
         &snapshots,
         |p| p.exists(),
         context,
@@ -67,6 +120,26 @@ pub fn run_dry_run_on_disk(
     )?;
 
     Ok(report)
+}
+
+pub async fn run_dry_run_with_ai_on_disk(
+    config: &RulesConfig,
+    folder_id: &str,
+    utc_offset_secs: i32,
+    secrets: &dyn SecretProvider,
+) -> Result<DryRunReport, EngineError> {
+    let folder = find_watched_folder(config, folder_id)?;
+    let (snapshots, existing_subdirs) = scan_folder_and_subdirs(config, &folder).await?;
+    plan_folder_with_optional_ai(
+        config,
+        &folder,
+        &snapshots,
+        &existing_subdirs,
+        utc_offset_secs,
+        SimulationOptions::dry_run(),
+        secrets,
+    )
+    .await
 }
 
 pub async fn execute_folder_once(
@@ -92,11 +165,186 @@ pub async fn execute_folder_once(
         SimulationOptions::live(),
     )?;
 
-    execute_planned_actions(&report.planned_actions, history, echo, retry_policy).await
+    execute_planned_actions_with_context(
+        &report.planned_actions,
+        &folder.id,
+        &folder.name,
+        history,
+        echo,
+        retry_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_folder_with_ai_once(
+    config: &RulesConfig,
+    folder: &WatchedFolder,
+    snapshots: &[FileSnapshot],
+    history: &HistoryStore,
+    echo: Option<&EchoSuppressor>,
+    retry_policy: RetryPolicy,
+    utc_offset_secs: i32,
+    secrets: &dyn SecretProvider,
+) -> Result<BatchExecutionReport, EngineError> {
+    let folder_clone = folder.clone();
+    let global_exclusions = config.global_exclusions.clone();
+    let existing_subdirs = tokio::task::spawn_blocking(move || {
+        collect_existing_subfolders(&folder_clone, &global_exclusions)
+    })
+    .await
+    .map_err(|err| EngineError::Config(err.to_string()))?;
+
+    let report = plan_folder_with_optional_ai(
+        config,
+        folder,
+        snapshots,
+        &existing_subdirs,
+        utc_offset_secs,
+        SimulationOptions::live(),
+        secrets,
+    )
+    .await?;
+
+    execute_planned_actions_with_context(
+        &report.planned_actions,
+        &folder.id,
+        &folder.name,
+        history,
+        echo,
+        retry_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_folder_by_id_with_ai_on_disk(
+    config: &RulesConfig,
+    folder_id: &str,
+    history: &HistoryStore,
+    echo: Option<&EchoSuppressor>,
+    retry_policy: RetryPolicy,
+    utc_offset_secs: i32,
+    secrets: &dyn SecretProvider,
+) -> Result<BatchExecutionReport, EngineError> {
+    let folder = find_watched_folder(config, folder_id)?;
+    let (snapshots, existing_subdirs) = scan_folder_and_subdirs(config, &folder).await?;
+    let report = plan_folder_with_optional_ai(
+        config,
+        &folder,
+        &snapshots,
+        &existing_subdirs,
+        utc_offset_secs,
+        SimulationOptions::live(),
+        secrets,
+    )
+    .await?;
+
+    execute_planned_actions_with_context(
+        &report.planned_actions,
+        &folder.id,
+        &folder.name,
+        history,
+        echo,
+        retry_policy,
+    )
+    .await
+}
+
+fn find_watched_folder(
+    config: &RulesConfig,
+    folder_id: &str,
+) -> Result<WatchedFolder, EngineError> {
+    config
+        .watched_folders
+        .iter()
+        .find(|f| f.id == folder_id)
+        .cloned()
+        .ok_or_else(|| EngineError::Config(format!("watched folder '{folder_id}' was not found")))
+}
+
+async fn scan_folder_and_subdirs(
+    config: &RulesConfig,
+    folder: &WatchedFolder,
+) -> Result<(Vec<FileSnapshot>, Vec<String>), EngineError> {
+    let folder_clone = folder.clone();
+    let global_exclusions = config.global_exclusions.clone();
+    let extract_options = resolve_content_extract_options(config, folder);
+
+    tokio::task::spawn_blocking(move || {
+        let snapshots =
+            scan_folder_snapshots_with_options(&folder_clone, &global_exclusions, extract_options)?;
+        let existing_subdirs = collect_existing_subfolders(&folder_clone, &global_exclusions);
+        Ok::<(Vec<FileSnapshot>, Vec<String>), EngineError>((snapshots, existing_subdirs))
+    })
+    .await
+    .map_err(|err| EngineError::Config(err.to_string()))?
+}
+
+async fn plan_folder_with_optional_ai(
+    config: &RulesConfig,
+    folder: &WatchedFolder,
+    snapshots: &[FileSnapshot],
+    existing_subdirs: &[String],
+    utc_offset_secs: i32,
+    options: SimulationOptions,
+    secrets: &dyn SecretProvider,
+) -> Result<DryRunReport, EngineError> {
+    let org = EffectiveOrganization::resolve(&config.organization, folder);
+    let context = EvaluationContext {
+        now_unix_secs: current_unix_secs(),
+        utc_offset_secs,
+    };
+
+    if !org.uses_ai() {
+        return Ok(plan_folder_run(
+            config,
+            folder,
+            snapshots,
+            |p| p.exists(),
+            context,
+            options,
+        )?);
+    }
+
+    if !config.ai.enabled {
+        return Err(EngineError::Ai(
+            "la carpeta usa organización con IA, pero la IA está desactivada en Ajustes".to_owned(),
+        ));
+    }
+
+    let candidates =
+        select_files_for_ai(config, folder, snapshots, |p| p.exists(), context, options)?;
+    let proposals = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        run_ai_pipeline(config, folder, &candidates, existing_subdirs, secrets).await?
+    };
+
+    Ok(plan_folder_with_ai_proposals(
+        config,
+        folder,
+        snapshots,
+        &proposals,
+        |p| p.exists(),
+        context,
+        options,
+    )?)
 }
 
 pub async fn execute_planned_actions(
     actions: &[PlannedAction],
+    history: &HistoryStore,
+    echo: Option<&EchoSuppressor>,
+    retry_policy: RetryPolicy,
+) -> Result<BatchExecutionReport, EngineError> {
+    execute_planned_actions_with_context(actions, "", "", history, echo, retry_policy).await
+}
+
+pub async fn execute_planned_actions_with_context(
+    actions: &[PlannedAction],
+    folder_id: &str,
+    folder_name: &str,
     history: &HistoryStore,
     echo: Option<&EchoSuppressor>,
     retry_policy: RetryPolicy,
@@ -135,6 +383,10 @@ pub async fn execute_planned_actions(
 
         let now_ts = current_unix_secs();
         let entry_id = Uuid::new_v4().to_string();
+        let strategy_label = action
+            .reason_label
+            .clone()
+            .unwrap_or_else(|| action.rule_name.clone());
 
         match action.action_kind {
             PlannedActionKind::Move | PlannedActionKind::Rename => {
@@ -146,8 +398,11 @@ pub async fn execute_planned_actions(
                 pending_history.push(NewHistoryEntry {
                     id: entry_id,
                     batch_id: batch_id.clone(),
+                    folder_id: folder_id.to_owned(),
+                    folder_name: folder_name.to_owned(),
                     rule_id: action.rule_id.clone(),
                     rule_name: action.rule_name.clone(),
+                    strategy_label,
                     action_type: action.action_kind,
                     source_path: action.source_path.to_string_lossy().into_owned(),
                     dest_path: Some(actual_dest.to_string_lossy().into_owned()),
@@ -166,8 +421,11 @@ pub async fn execute_planned_actions(
                 pending_history.push(NewHistoryEntry {
                     id: entry_id,
                     batch_id: batch_id.clone(),
+                    folder_id: folder_id.to_owned(),
+                    folder_name: folder_name.to_owned(),
                     rule_id: action.rule_id.clone(),
                     rule_name: action.rule_name.clone(),
+                    strategy_label,
                     action_type: PlannedActionKind::Copy,
                     source_path: action.source_path.to_string_lossy().into_owned(),
                     dest_path: Some(actual_dest.to_string_lossy().into_owned()),
@@ -188,8 +446,11 @@ pub async fn execute_planned_actions(
                 pending_history.push(NewHistoryEntry {
                     id: entry_id,
                     batch_id: batch_id.clone(),
+                    folder_id: folder_id.to_owned(),
+                    folder_name: folder_name.to_owned(),
                     rule_id: action.rule_id.clone(),
                     rule_name: action.rule_name.clone(),
+                    strategy_label,
                     action_type: PlannedActionKind::Trash,
                     source_path: action.source_path.to_string_lossy().into_owned(),
                     dest_path: None,
@@ -334,11 +595,13 @@ fn validate_entry_undoable(entry: &HistoryEntry) -> Result<(), EngineError> {
 }
 
 fn entry_dest_path(entry: &HistoryEntry) -> Result<PathBuf, EngineError> {
-    entry.dest_path.as_ref().map(PathBuf::from).ok_or_else(|| {
-        EngineError::UndoDestinationMissing {
+    entry
+        .dest_path
+        .as_ref()
+        .map(PathBuf::from)
+        .ok_or_else(|| EngineError::UndoDestinationMissing {
             path: PathBuf::from(&entry.source_path),
-        }
-    })
+        })
 }
 
 fn verify_destination_matches(entry: &HistoryEntry) -> Result<(), EngineError> {
@@ -395,8 +658,8 @@ fn preflight_validate_batch_undo(applied: &[HistoryEntry]) -> Result<(), EngineE
                         return Err(EngineError::UndoSourceCollision { source_path });
                     }
                 }
-                freed_paths.insert(dst_norm);
                 newly_occupied.remove(&dst_norm);
+                freed_paths.insert(dst_norm);
                 newly_occupied.insert(src_norm);
             }
             PlannedActionKind::Copy => {

@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keplerfile_core::{
-    is_ignored_temp_extension, plan_folder_with_compiled, validate_config, CompiledRuleset,
-    EvaluationContext, NormalizedWindowsPath, RulesConfig, SimulationOptions, WatchedFolder,
+    is_ignored_temp_extension, plan_folder_with_ai_proposals, plan_folder_with_compiled,
+    select_files_for_ai, validate_config, CompiledRuleset, DryRunReport, EffectiveOrganization,
+    EvaluationContext, ExclusionMatcher, FileSnapshot, NormalizedWindowsPath, RulesConfig,
+    SimulationOptions, WatchedFolder,
 };
 use notify::{
     event::{ModifyKind, RenameMode},
@@ -18,13 +20,19 @@ use notify_debouncer_full::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::ai::run_ai_pipeline;
+use crate::content::supports_content_extraction;
 use crate::echo::EchoSuppressor;
 use crate::error::EngineError;
-use crate::executor::{execute_planned_actions, BatchExecutionReport};
+use crate::executor::{
+    collect_existing_subfolders, execute_planned_actions_with_context,
+    resolve_content_extract_options, BatchExecutionReport,
+};
 use crate::history::HistoryStore;
+use crate::secrets::{SecretProvider, WindowsCredentialStore};
 use crate::windows_fs::{
-    current_unix_secs, probe_file_unlocked, scan_folder_snapshots, snapshot_file,
-    LockProbeResult, RetryPolicy,
+    current_unix_secs, probe_file_unlocked, scan_folder_snapshots_with_options, snapshot_file,
+    snapshot_file_with_content, LockProbeResult, RetryPolicy,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 2048;
@@ -110,7 +118,7 @@ enum EngineCommand {
         reply: oneshot::Sender<Result<(), EngineError>>,
     },
     ReloadConfig {
-        config: RulesConfig,
+        config: Box<RulesConfig>,
         reply: oneshot::Sender<Result<(), EngineError>>,
     },
     SetPaused {
@@ -144,7 +152,10 @@ impl WatcherHandle {
     pub async fn reload_config(&self, config: RulesConfig) -> Result<(), EngineError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(EngineCommand::ReloadConfig { config, reply })
+            .send(EngineCommand::ReloadConfig {
+                config: Box::new(config),
+                reply,
+            })
             .await
             .map_err(|_| EngineError::Watcher("watcher loop is not running".to_owned()))?;
         rx.await
@@ -227,19 +238,11 @@ pub fn start_watcher_engine(
 
     let callback_tx = cmd_tx.clone();
     let callback_overflow = Arc::clone(&overflow_flag);
-    let mut debouncer = new_debouncer(
+    let mut debouncer = create_debouncer(
         watcher_config.debounce_duration,
-        None,
-        move |result: DebounceEventResult| {
-            if callback_tx
-                .try_send(EngineCommand::DebouncedBatch(result))
-                .is_err()
-            {
-                callback_overflow.store(true, Ordering::SeqCst);
-            }
-        },
-    )
-    .map_err(|err| EngineError::Watcher(err.to_string()))?;
+        callback_tx,
+        callback_overflow,
+    )?;
 
     let mut active_watches: HashMap<String, (PathBuf, bool)> = HashMap::new();
     let watch_warnings = sync_watches(&mut debouncer, &initial_config, &mut active_watches);
@@ -248,6 +251,7 @@ pub fn start_watcher_engine(
         config: initial_config,
         ruleset: compiled,
         history,
+        secrets: Arc::new(WindowsCredentialStore::default()),
         echo: echo.clone(),
         watcher_config,
         debouncer: Some(debouncer),
@@ -276,6 +280,7 @@ struct WatcherActorState {
     config: RulesConfig,
     ruleset: CompiledRuleset,
     history: HistoryStore,
+    secrets: Arc<dyn SecretProvider>,
     echo: EchoSuppressor,
     watcher_config: WatcherConfig,
     debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
@@ -338,7 +343,12 @@ async fn run_watcher_actor(
                 let _ = reply.send(Ok(()));
             }
             EngineCommand::TriggerRescanFolder { folder_id, reply } => {
-                let res = if state.config.watched_folders.iter().any(|f| f.id == folder_id) {
+                let res = if state
+                    .config
+                    .watched_folders
+                    .iter()
+                    .any(|f| f.id == folder_id)
+                {
                     run_folder_rescan(&mut state, &folder_id).await;
                     Ok(())
                 } else {
@@ -349,14 +359,12 @@ async fn run_watcher_actor(
                 let _ = reply.send(res);
             }
             EngineCommand::ReloadConfig { config, reply } => {
-                let outcome = apply_config_reload(&mut state, config);
+                let outcome = apply_config_reload(&mut state, *config);
                 let _ = reply.send(outcome);
             }
             EngineCommand::SetPaused { paused, reply } => {
                 state.config.global_paused = paused;
-                let _ = state
-                    .event_tx
-                    .send(EngineEvent::PausedChanged { paused });
+                let _ = state.event_tx.send(EngineEvent::PausedChanged { paused });
                 if !paused {
                     let ids: Vec<String> = state
                         .config
@@ -424,10 +432,38 @@ async fn handle_debounced_result(state: &mut WatcherActorState, result: Debounce
                 }
             }
 
+            let mut topic_rescan_folders: Vec<String> = Vec::new();
             for path in candidate_paths {
                 if let Some(folder_id) = find_matching_folder_id(state, &path) {
+                    if let Some(folder) = state
+                        .config
+                        .watched_folders
+                        .iter()
+                        .find(|f| f.id == folder_id && f.enabled)
+                    {
+                        if let Ok(matcher) =
+                            ExclusionMatcher::compile(folder, &state.config.global_exclusions)
+                        {
+                            let rel = path.strip_prefix(&folder.path).ok();
+                            if matcher.matches_file(&path, rel) {
+                                continue;
+                            }
+                        }
+                        let org =
+                            EffectiveOrganization::resolve(&state.config.organization, folder);
+                        if org.uses_topic_clustering() {
+                            if !topic_rescan_folders.contains(&folder_id) {
+                                topic_rescan_folders.push(folder_id);
+                            }
+                            continue;
+                        }
+                    }
                     process_candidate_file(state, &folder_id, &path, 1).await;
                 }
+            }
+
+            for folder_id in topic_rescan_folders {
+                run_folder_rescan(state, &folder_id).await;
             }
         }
         Err(errors) => {
@@ -471,7 +507,33 @@ async fn process_candidate_file(
         return;
     };
 
-    let Ok(Some(snapshot)) = snapshot_file(path, Some(&folder.path)) else {
+    let extract_opts = resolve_content_extract_options(&state.config, &folder);
+
+    if let Ok(matcher) = ExclusionMatcher::compile(&folder, &state.config.global_exclusions) {
+        let rel = path.strip_prefix(&folder.path).ok();
+        if matcher.matches_file(path, rel) {
+            return;
+        }
+    }
+
+    let org = EffectiveOrganization::resolve(&state.config.organization, &folder);
+    if org.uses_topic_clustering() {
+        run_folder_rescan(state, &folder.id).await;
+        return;
+    }
+
+    let ai_live_enabled =
+        org.uses_ai() && state.config.ai.enabled && state.config.ai.allow_auto_watcher_ai;
+    let use_extract = (org.uses_smart_phase() || ai_live_enabled)
+        && extract_opts.enabled
+        && supports_content_extraction(path);
+    let snapshot_res = if use_extract {
+        snapshot_file_with_content(path, Some(&folder.path), Some(extract_opts))
+    } else {
+        snapshot_file(path, Some(&folder.path))
+    };
+
+    let Ok(Some(snapshot)) = snapshot_res else {
         return;
     };
 
@@ -483,27 +545,39 @@ async fn process_candidate_file(
         return;
     }
 
-    let context = EvaluationContext {
-        now_unix_secs: current_unix_secs(),
-        utc_offset_secs: state.watcher_config.utc_offset_secs,
-    };
-
-    let plan = match plan_folder_with_compiled(
-        state.config.global_paused,
-        &state.ruleset,
-        &folder,
-        &[snapshot],
-        &mut |p| p.exists(),
-        context,
-        SimulationOptions::live(),
-    ) {
-        Ok(report) => report,
-        Err(err) => {
-            let _ = state.event_tx.send(EngineEvent::NonFatalError {
-                message: err.to_string(),
-            });
+    if use_extract && snapshot.content_preview.is_none() {
+        if let LockProbeResult::Locked = probe_file_unlocked(path) {
+            queue_retry_for_file(state, folder_id, path, attempt);
             return;
         }
+    }
+
+    if ai_live_enabled {
+        match probe_file_unlocked(path) {
+            LockProbeResult::Unlocked => {}
+            LockProbeResult::NotFound => return,
+            LockProbeResult::Locked => {
+                queue_retry_for_file(state, folder_id, path, attempt);
+                return;
+            }
+            LockProbeResult::IoError(err) => {
+                let _ = state.event_tx.send(EngineEvent::NonFatalError {
+                    message: format!("lock probe failed for '{}': {err}", path.display()),
+                });
+                return;
+            }
+        }
+    }
+
+    let Some(plan) = plan_watcher_snapshots(
+        state,
+        &folder,
+        std::slice::from_ref(&snapshot),
+        ai_live_enabled,
+    )
+    .await
+    else {
+        return;
     };
 
     if plan.planned_actions.is_empty() {
@@ -514,33 +588,7 @@ async fn process_candidate_file(
         LockProbeResult::Unlocked => {}
         LockProbeResult::NotFound => return,
         LockProbeResult::Locked => {
-            let max_attempts = state.watcher_config.retry_policy.max_attempts.max(1);
-            if attempt < max_attempts {
-                let delay = state.watcher_config.retry_policy.delay_for_attempt(attempt);
-                let _ = state.event_tx.send(EngineEvent::FileQueuedForRetry {
-                    path: path.to_string_lossy().into_owned(),
-                    attempt,
-                    max_attempts,
-                });
-                let tx = state.cmd_tx.clone();
-                let folder_id_owned = folder_id.to_owned();
-                let path_owned = path.to_path_buf();
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = tx
-                        .send(EngineCommand::RetryFile {
-                            folder_id: folder_id_owned,
-                            path: path_owned,
-                            attempt: attempt + 1,
-                        })
-                        .await;
-                });
-            } else {
-                let _ = state.event_tx.send(EngineEvent::FileSkippedLocked {
-                    path: path.to_string_lossy().into_owned(),
-                    attempts: max_attempts,
-                });
-            }
+            queue_retry_for_file(state, folder_id, path, attempt);
             return;
         }
         LockProbeResult::IoError(err) => {
@@ -555,8 +603,10 @@ async fn process_candidate_file(
         max_attempts: 1,
         base_delay: Duration::from_millis(1),
     };
-    match execute_planned_actions(
+    match execute_planned_actions_with_context(
         &plan.planned_actions,
+        &folder.id,
+        &folder.name,
         &state.history,
         Some(&state.echo),
         immediate_policy,
@@ -591,8 +641,12 @@ async fn run_folder_rescan(state: &mut WatcherActorState, folder_id: &str) {
     };
 
     let folder_for_scan = folder.clone();
-    let scan_result =
-        tokio::task::spawn_blocking(move || scan_folder_snapshots(&folder_for_scan)).await;
+    let global_exclusions = state.config.global_exclusions.clone();
+    let extract_opts = resolve_content_extract_options(&state.config, &folder);
+    let scan_result = tokio::task::spawn_blocking(move || {
+        scan_folder_snapshots_with_options(&folder_for_scan, &global_exclusions, extract_opts)
+    })
+    .await;
     let snapshots = match scan_result {
         Ok(Ok(list)) => list,
         Ok(Err(err)) => {
@@ -609,27 +663,13 @@ async fn run_folder_rescan(state: &mut WatcherActorState, folder_id: &str) {
         }
     };
 
-    let context = EvaluationContext {
-        now_unix_secs: current_unix_secs(),
-        utc_offset_secs: state.watcher_config.utc_offset_secs,
-    };
+    let org = EffectiveOrganization::resolve(&state.config.organization, &folder);
+    let ai_live_enabled =
+        org.uses_ai() && state.config.ai.enabled && state.config.ai.allow_auto_watcher_ai;
 
-    let plan = match plan_folder_with_compiled(
-        state.config.global_paused,
-        &state.ruleset,
-        &folder,
-        &snapshots,
-        &mut |p| p.exists(),
-        context,
-        SimulationOptions::live(),
-    ) {
-        Ok(report) => report,
-        Err(err) => {
-            let _ = state.event_tx.send(EngineEvent::NonFatalError {
-                message: err.to_string(),
-            });
-            return;
-        }
+    let Some(plan) = plan_watcher_snapshots(state, &folder, &snapshots, ai_live_enabled).await
+    else {
+        return;
     };
 
     let mut ready_actions = Vec::new();
@@ -679,8 +719,10 @@ async fn run_folder_rescan(state: &mut WatcherActorState, folder_id: &str) {
             max_attempts: 1,
             base_delay: Duration::from_millis(1),
         };
-        match execute_planned_actions(
+        match execute_planned_actions_with_context(
             &ready_actions,
+            &folder.id,
+            &folder.name,
             &state.history,
             Some(&state.echo),
             immediate_policy,
@@ -705,6 +747,103 @@ async fn run_folder_rescan(state: &mut WatcherActorState, folder_id: &str) {
         folder_id: folder.id,
         actions_count,
     });
+}
+
+async fn plan_watcher_snapshots(
+    state: &WatcherActorState,
+    folder: &WatchedFolder,
+    snapshots: &[FileSnapshot],
+    ai_live_enabled: bool,
+) -> Option<DryRunReport> {
+    let context = EvaluationContext {
+        now_unix_secs: current_unix_secs(),
+        utc_offset_secs: state.watcher_config.utc_offset_secs,
+    };
+
+    if !ai_live_enabled {
+        return match plan_folder_with_compiled(
+            &state.config,
+            &state.ruleset,
+            folder,
+            snapshots,
+            &mut |p| p.exists(),
+            context,
+            SimulationOptions::live(),
+        ) {
+            Ok(report) => Some(report),
+            Err(err) => {
+                let _ = state.event_tx.send(EngineEvent::NonFatalError {
+                    message: err.to_string(),
+                });
+                None
+            }
+        };
+    }
+
+    let candidates = match select_files_for_ai(
+        &state.config,
+        folder,
+        snapshots,
+        |p| p.exists(),
+        context,
+        SimulationOptions::live(),
+    ) {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = state.event_tx.send(EngineEvent::NonFatalError {
+                message: err.to_string(),
+            });
+            return None;
+        }
+    };
+
+    let proposals = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let folder_clone = folder.clone();
+        let global_exclusions = state.config.global_exclusions.clone();
+        let existing_subdirs = tokio::task::spawn_blocking(move || {
+            collect_existing_subfolders(&folder_clone, &global_exclusions)
+        })
+        .await
+        .unwrap_or_default();
+
+        match run_ai_pipeline(
+            &state.config,
+            folder,
+            &candidates,
+            &existing_subdirs,
+            state.secrets.as_ref(),
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(err) => {
+                let _ = state.event_tx.send(EngineEvent::NonFatalError {
+                    message: err.to_string(),
+                });
+                Vec::new()
+            }
+        }
+    };
+
+    match plan_folder_with_ai_proposals(
+        &state.config,
+        folder,
+        snapshots,
+        &proposals,
+        |p| p.exists(),
+        context,
+        SimulationOptions::live(),
+    ) {
+        Ok(report) => Some(report),
+        Err(err) => {
+            let _ = state.event_tx.send(EngineEvent::NonFatalError {
+                message: err.to_string(),
+            });
+            None
+        }
+    }
 }
 
 fn handle_overflow(
@@ -752,6 +891,20 @@ fn apply_config_reload(
     validate_config(&new_config)?;
     let new_ruleset = CompiledRuleset::compile(&new_config)?;
 
+    if new_config.debounce_ms != state.config.debounce_ms {
+        if let Some(old_debouncer) = state.debouncer.take() {
+            old_debouncer.stop();
+        }
+        state.active_watches.clear();
+        let next_duration = Duration::from_millis(new_config.debounce_ms.max(50));
+        state.watcher_config.debounce_duration = next_duration;
+        state.debouncer = Some(create_debouncer(
+            next_duration,
+            state.cmd_tx.clone(),
+            Arc::clone(&state.overflow_flag),
+        )?);
+    }
+
     if let Some(debouncer) = state.debouncer.as_mut() {
         let warnings = sync_watches(debouncer, &new_config, &mut state.active_watches);
         for warning in warnings {
@@ -765,6 +918,56 @@ fn apply_config_reload(
     state.ruleset = new_ruleset;
     let _ = state.event_tx.send(EngineEvent::ConfigReloaded);
     Ok(())
+}
+
+fn create_debouncer(
+    debounce_duration: Duration,
+    callback_tx: mpsc::Sender<EngineCommand>,
+    callback_overflow: Arc<AtomicBool>,
+) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, EngineError> {
+    new_debouncer(
+        debounce_duration,
+        None,
+        move |result: DebounceEventResult| {
+            if callback_tx
+                .try_send(EngineCommand::DebouncedBatch(result))
+                .is_err()
+            {
+                callback_overflow.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .map_err(|err| EngineError::Watcher(err.to_string()))
+}
+
+fn queue_retry_for_file(state: &WatcherActorState, folder_id: &str, path: &Path, attempt: u32) {
+    let max_attempts = state.watcher_config.retry_policy.max_attempts.max(1);
+    if attempt < max_attempts {
+        let delay = state.watcher_config.retry_policy.delay_for_attempt(attempt);
+        let _ = state.event_tx.send(EngineEvent::FileQueuedForRetry {
+            path: path.to_string_lossy().into_owned(),
+            attempt,
+            max_attempts,
+        });
+        let tx = state.cmd_tx.clone();
+        let folder_id_owned = folder_id.to_owned();
+        let path_owned = path.to_path_buf();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx
+                .send(EngineCommand::RetryFile {
+                    folder_id: folder_id_owned,
+                    path: path_owned,
+                    attempt: attempt + 1,
+                })
+                .await;
+        });
+    } else {
+        let _ = state.event_tx.send(EngineEvent::FileSkippedLocked {
+            path: path.to_string_lossy().into_owned(),
+            attempts: max_attempts,
+        });
+    }
 }
 
 fn sync_watches(

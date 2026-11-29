@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 
 use keplerfile_core::{
     civil_date_from_unix, detect_rule_cycles, evaluate_rule, export_rules_json, import_rules_json,
-    is_ignored_temp_extension, plan_folder_run, resolve_collision, validate_config,
-    validate_directory_safety, validate_file_safety, validate_rule_save, ComparisonOperator,
-    Condition, CoreError, EvaluationContext, FileSnapshot, MatchMode, NormalizedWindowsPath,
-    PathSafetyViolation, PlannedActionKind, Rule, RuleAction, RulesConfig, SimulationOptions,
-    SizeUnit, SkipReason, TextOperator, WatchedFolder, CURRENT_SCHEMA_VERSION,
+    is_ignored_temp_extension, plan_folder_run, plan_folder_with_ai_proposals, resolve_collision,
+    sanitize_folder_segment, select_files_for_ai, validate_config, validate_directory_safety,
+    validate_file_safety, validate_rule_save, validate_windows_filename_str, AiPipelineMode,
+    AiProposalItem, AiProviderConfig, AiProviderKind, AiSettings, CombinedPipeline,
+    ComparisonOperator, Condition, CoreError, DateCriterion, DateFormatOption, EvaluationContext,
+    ExclusionEntry, ExclusionKind, FileSnapshot, FolderOrganizationOverride, MatchMode,
+    NormalizedWindowsPath, OrganizationMode, OrganizationSettings, PathSafetyViolation,
+    PlannedActionKind, Rule, RuleAction, RulesConfig, SimulationOptions, SizeUnit, SkipReason,
+    TextOperator, TopicFallbackStrategy, WatchedFolder, CURRENT_SCHEMA_VERSION,
 };
 
 fn ctx() -> EvaluationContext {
@@ -28,6 +32,16 @@ fn folder(id: &str, name: &str, path: &str, recursive: bool) -> WatchedFolder {
         path: PathBuf::from(path),
         enabled: true,
         recursive,
+        exclusions: Vec::new(),
+        organization_override: None,
+    }
+}
+
+fn cfg(watched_folders: Vec<WatchedFolder>, rules: Vec<Rule>) -> RulesConfig {
+    RulesConfig {
+        watched_folders,
+        rules,
+        ..RulesConfig::default()
     }
 }
 
@@ -51,16 +65,14 @@ fn no_existing_paths(_: &Path) -> bool {
 
 #[test]
 fn config_json_roundtrip_and_schema_validation() -> Result<(), CoreError> {
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![folder(
+    let config = cfg(
+        vec![folder(
             "inbox",
             "Downloads",
             r"C:\Users\Alice\Downloads",
             false,
         )],
-        rules: vec![rule(
+        vec![rule(
             "pdfs",
             1,
             vec![Condition::Extension {
@@ -72,7 +84,7 @@ fn config_json_roundtrip_and_schema_validation() -> Result<(), CoreError> {
                 rename_template: Some("{year}-{month}-{day}_{name}.{ext}".to_owned()),
             },
         )],
-    };
+    );
 
     let json = export_rules_json(&config)?;
     let parsed = import_rules_json(&json)?;
@@ -92,7 +104,7 @@ fn json_import_rejects_wrong_schema_and_unknown_fields() {
     assert!(matches!(
         err,
         Err(CoreError::UnsupportedSchemaVersion {
-            expected: 1,
+            expected: CURRENT_SCHEMA_VERSION,
             found: 99
         })
     ));
@@ -253,12 +265,7 @@ fn temp_download_extensions_and_symlinks_are_ignored() -> Result<(), CoreError> 
             rename_template: None,
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
 
     let mut symlink =
         FileSnapshot::from_path(PathBuf::from(r"C:\Users\Alice\Inbox\link.txt"), 10, 100);
@@ -310,9 +317,11 @@ fn evaluator_handles_and_or_and_all_condition_types() -> Result<(), CoreError> {
         relative_path: Some(PathBuf::from(r"2026\Factura_José_100.PDF")),
         size_bytes: 2 * 1_048_576,
         modified_unix_secs: ctx().now_unix_secs - (10 * 86_400 + 3600),
+        created_unix_secs: ctx().now_unix_secs - (10 * 86_400 + 3600),
         is_dir: false,
         is_symlink: false,
         is_reparse_point: false,
+        content_preview: None,
     };
 
     let and_rule = Rule {
@@ -441,12 +450,7 @@ fn templates_render_dates_special_chars_and_extensionless_files() -> Result<(), 
             rename_template: Some("{year}-{month}-{day}_{name}.{ext}".to_owned()),
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
 
     let ts = 1_795_900_800;
     let special = FileSnapshot::from_path(
@@ -500,12 +504,7 @@ fn template_blocks_dynamic_protected_path_expansion() -> Result<(), CoreError> {
             rename_template: None,
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
     let tricky = FileSnapshot::from_path(
         PathBuf::from(r"C:\Users\Alice\Inbox\AppData.txt"),
         10,
@@ -526,11 +525,9 @@ fn template_blocks_dynamic_protected_path_expansion() -> Result<(), CoreError> {
         SkipReason::BlockedDestination { .. }
     ));
 
-    let dynamic_cycle = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f],
-        rules: vec![rule(
+    let dynamic_cycle = cfg(
+        vec![f],
+        vec![rule(
             "ancestor_tpl",
             1,
             vec![Condition::Extension {
@@ -542,7 +539,7 @@ fn template_blocks_dynamic_protected_path_expansion() -> Result<(), CoreError> {
                 rename_template: None,
             },
         )],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&dynamic_cycle),
         Err(CoreError::RuleCycleDetected { .. })
@@ -574,18 +571,14 @@ fn template_validation_rejects_invalid_placeholders_and_separators() {
             template: r"..\{name}.{ext}".to_owned(),
         },
     );
-    let cfg1 = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![folder("f", "F", r"C:\Users\Alice\Inbox", false)],
-        rules: vec![bad_placeholder],
-    };
-    let cfg2 = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![folder("f", "F", r"C:\Users\Alice\Inbox", false)],
-        rules: vec![bad_sep],
-    };
+    let cfg1 = cfg(
+        vec![folder("f", "F", r"C:\Users\Alice\Inbox", false)],
+        vec![bad_placeholder],
+    );
+    let cfg2 = cfg(
+        vec![folder("f", "F", r"C:\Users\Alice\Inbox", false)],
+        vec![bad_sep],
+    );
     assert!(matches!(
         validate_config(&cfg1),
         Err(CoreError::InvalidTemplate { .. })
@@ -636,12 +629,7 @@ fn dry_run_resolves_in_batch_and_case_insensitive_collisions() -> Result<(), Cor
             rename_template: Some("invoice.{ext}".to_owned()),
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
 
     let f1 = FileSnapshot::from_path(
         PathBuf::from(r"C:\Users\Alice\Inbox\a\One.PDF"),
@@ -702,12 +690,7 @@ fn self_path_move_skips_instead_of_renaming_to_suffix_and_case_rename_works(
             template: "notes.txt".to_owned(),
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
 
     let same = FileSnapshot::from_path(
         PathBuf::from(r"C:\Users\Alice\Inbox\notes.txt"),
@@ -800,16 +783,14 @@ fn cycle_detection_blocks_direct_indirect_and_recursive_loops() -> Result<(), Co
     );
     r_ca.folder_ids = vec!["c".to_owned()];
 
-    let base_config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![
+    let base_config = cfg(
+        vec![
             folder("a", "A", r"D:\FolderA", false),
             folder("b", "B", r"D:\FolderB", false),
             folder("c", "C", r"D:\FolderC", false),
         ],
-        rules: vec![r_ab, r_bc],
-    };
+        vec![r_ab, r_bc],
+    );
     detect_rule_cycles(&base_config)?;
 
     let err = validate_rule_save(&base_config, r_ca.clone());
@@ -820,11 +801,9 @@ fn cycle_detection_blocks_direct_indirect_and_recursive_loops() -> Result<(), Co
     let saved_disabled = validate_rule_save(&base_config, disabled_ca)?;
     assert_eq!(saved_disabled.rules.len(), 3);
 
-    let recursive_self = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![folder("dl", "Downloads", r"C:\Users\Alice\Downloads", true)],
-        rules: vec![rule(
+    let recursive_self = cfg(
+        vec![folder("dl", "Downloads", r"C:\Users\Alice\Downloads", true)],
+        vec![rule(
             "sort_year",
             1,
             vec![Condition::Extension {
@@ -836,22 +815,20 @@ fn cycle_detection_blocks_direct_indirect_and_recursive_loops() -> Result<(), Co
                 rename_template: None,
             },
         )],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&recursive_self),
         Err(CoreError::RuleCycleDetected { .. })
     ));
 
-    let non_recursive_subfolder = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![folder(
+    let non_recursive_subfolder = cfg(
+        vec![folder(
             "dl",
             "Downloads",
             r"C:\Users\Alice\Downloads",
             false,
         )],
-        rules: vec![rule(
+        vec![rule(
             "sort_year",
             1,
             vec![Condition::Extension {
@@ -863,17 +840,15 @@ fn cycle_detection_blocks_direct_indirect_and_recursive_loops() -> Result<(), Co
                 rename_template: None,
             },
         )],
-    };
+    );
     detect_rule_cycles(&non_recursive_subfolder)?;
 
-    let recursive_sub_cycle = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![
+    let recursive_sub_cycle = cfg(
+        vec![
             folder("a", "A", r"D:\FolderA", false),
             folder("b", "B", r"D:\FolderB", true),
         ],
-        rules: vec![
+        vec![
             Rule {
                 folder_ids: vec!["a".to_owned()],
                 ..rule(
@@ -905,7 +880,7 @@ fn cycle_detection_blocks_direct_indirect_and_recursive_loops() -> Result<(), Co
                 )
             },
         ],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&recursive_sub_cycle),
         Err(CoreError::RuleCycleDetected { .. })
@@ -960,10 +935,11 @@ fn priority_and_stop_on_match_control_execution_order() -> Result<(), CoreError>
     );
 
     let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
         global_paused: true,
-        watched_folders: vec![f.clone()],
-        rules: vec![move_after_rename, rename_in_place, copy_backup],
+        ..cfg(
+            vec![f.clone()],
+            vec![move_after_rename, rename_in_place, copy_backup],
+        )
     };
 
     let sample = FileSnapshot::from_path(
@@ -1048,9 +1024,11 @@ fn non_utf8_lone_surrogate_os_strings_do_not_panic() -> Result<(), CoreError> {
         relative_path: None,
         size_bytes: 128,
         modified_unix_secs: ctx().now_unix_secs,
+        created_unix_secs: ctx().now_unix_secs,
         is_dir: false,
         is_symlink: false,
         is_reparse_point: false,
+        content_preview: None,
     };
 
     let f = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", false);
@@ -1066,12 +1044,7 @@ fn non_utf8_lone_surrogate_os_strings_do_not_panic() -> Result<(), CoreError> {
             rename_template: Some("{year}_{name}.{ext}".to_owned()),
         },
     );
-    let config = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f.clone()],
-        rules: vec![r],
-    };
+    let config = cfg(vec![f.clone()], vec![r]);
 
     let mut expected_name = OsString::from("2026_");
     expected_name.push(OsString::from_wide(&[
@@ -1118,50 +1091,39 @@ fn non_utf8_lone_surrogate_os_strings_do_not_panic() -> Result<(), CoreError> {
 fn validation_catches_bad_patterns_duplicates_overflow_and_unknown_refs() {
     let valid_folder = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", false);
 
-    let dup_folders = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder.clone(), valid_folder.clone()],
-        rules: Vec::new(),
-    };
+    let dup_folders = cfg(vec![valid_folder.clone(), valid_folder.clone()], Vec::new());
     assert!(matches!(
         validate_config(&dup_folders),
         Err(CoreError::DuplicateFolderId(_))
     ));
 
-    let dup_rules = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder.clone()],
-        rules: vec![
+    let dup_rules = cfg(
+        vec![valid_folder.clone()],
+        vec![
             rule("r1", 1, Vec::new(), RuleAction::Trash),
             rule("r1", 2, Vec::new(), RuleAction::Trash),
         ],
-    };
+    );
     assert!(matches!(
         validate_config(&dup_rules),
         Err(CoreError::DuplicateRuleId(_))
     ));
 
-    let unknown_ref = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder.clone()],
-        rules: vec![Rule {
+    let unknown_ref = cfg(
+        vec![valid_folder.clone()],
+        vec![Rule {
             folder_ids: vec!["missing".to_owned()],
             ..rule("r1", 1, Vec::new(), RuleAction::Trash)
         }],
-    };
+    );
     assert!(matches!(
         validate_config(&unknown_ref),
         Err(CoreError::UnknownFolderReference { .. })
     ));
 
-    let bad_regex = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder.clone()],
-        rules: vec![rule(
+    let bad_regex = cfg(
+        vec![valid_folder.clone()],
+        vec![rule(
             "bad_rx",
             1,
             vec![Condition::Regex {
@@ -1171,17 +1133,15 @@ fn validation_catches_bad_patterns_duplicates_overflow_and_unknown_refs() {
             }],
             RuleAction::Trash,
         )],
-    };
+    );
     assert!(matches!(
         validate_config(&bad_regex),
         Err(CoreError::InvalidRegexPattern { .. })
     ));
 
-    let bad_glob = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder.clone()],
-        rules: vec![rule(
+    let bad_glob = cfg(
+        vec![valid_folder.clone()],
+        vec![rule(
             "bad_glob",
             1,
             vec![Condition::Glob {
@@ -1191,17 +1151,15 @@ fn validation_catches_bad_patterns_duplicates_overflow_and_unknown_refs() {
             }],
             RuleAction::Trash,
         )],
-    };
+    );
     assert!(matches!(
         validate_config(&bad_glob),
         Err(CoreError::InvalidGlobPattern { .. })
     ));
 
-    let overflow_size = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![valid_folder],
-        rules: vec![rule(
+    let overflow_size = cfg(
+        vec![valid_folder],
+        vec![rule(
             "huge",
             1,
             vec![Condition::Size {
@@ -1211,7 +1169,7 @@ fn validation_catches_bad_patterns_duplicates_overflow_and_unknown_refs() {
             }],
             RuleAction::Trash,
         )],
-    };
+    );
     assert!(matches!(
         validate_config(&overflow_size),
         Err(CoreError::SizeOverflow { .. })
@@ -1221,11 +1179,9 @@ fn validation_catches_bad_patterns_duplicates_overflow_and_unknown_refs() {
 #[test]
 fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), CoreError> {
     let f_non_rec = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", false);
-    let copy_same_folder = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f_non_rec.clone()],
-        rules: vec![rule(
+    let copy_same_folder = cfg(
+        vec![f_non_rec.clone()],
+        vec![rule(
             "copy_self",
             1,
             vec![Condition::Extension {
@@ -1237,18 +1193,16 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
                 rename_template: None,
             },
         )],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&copy_same_folder),
         Err(CoreError::RuleCycleDetected { .. })
     ));
 
     let f_rec = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
-    let copy_recursive_sub = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f_rec],
-        rules: vec![rule(
+    let copy_recursive_sub = cfg(
+        vec![f_rec],
+        vec![rule(
             "copy_sub",
             1,
             vec![Condition::Extension {
@@ -1260,20 +1214,18 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
                 rename_template: None,
             },
         )],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&copy_recursive_sub),
         Err(CoreError::RuleCycleDetected { .. })
     ));
 
-    let copy_watched_sub_only_src = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![
+    let copy_watched_sub_only_src = cfg(
+        vec![
             f_non_rec.clone(),
             folder("sub", "Sub", r"C:\Users\Alice\Inbox\Sub", false),
         ],
-        rules: vec![Rule {
+        vec![Rule {
             folder_ids: vec!["inbox".to_owned()],
             ..rule(
                 "copy_to_sub",
@@ -1288,18 +1240,16 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
                 },
             )
         }],
-    };
+    );
     assert!(matches!(
         detect_rule_cycles(&copy_watched_sub_only_src),
         Err(CoreError::RuleCycleDetected { .. })
     ));
 
     for bad_rename in ["sub/file.txt", r"sub\file.txt", r"{year}\{name}.{ext}"] {
-        let bad_cfg = RulesConfig {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            global_paused: false,
-            watched_folders: vec![f_non_rec.clone()],
-            rules: vec![rule(
+        let bad_cfg = cfg(
+            vec![f_non_rec.clone()],
+            vec![rule(
                 "bad_sep",
                 1,
                 vec![Condition::Extension {
@@ -1310,18 +1260,16 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
                     template: bad_rename.to_owned(),
                 },
             )],
-        };
+        );
         assert!(matches!(
             validate_config(&bad_cfg),
             Err(CoreError::InvalidTemplate { .. })
         ));
     }
 
-    let ok_cfg = RulesConfig {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        global_paused: false,
-        watched_folders: vec![f_non_rec.clone()],
-        rules: vec![rule(
+    let ok_cfg = cfg(
+        vec![f_non_rec.clone()],
+        vec![rule(
             "ok",
             1,
             vec![Condition::Extension {
@@ -1330,7 +1278,7 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
             }],
             RuleAction::Trash,
         )],
-    };
+    );
     let report = plan_folder_run(
         &ok_cfg,
         &f_non_rec,
@@ -1346,6 +1294,810 @@ fn audit_copy_cycles_rename_separators_and_lossy_report_json() -> Result<(), Cor
     let serialized = serde_json::to_string(&report)?;
     assert!(serialized.contains("\"action_kind\":\"trash\""));
     assert!(serialized.contains("\"scanned_files\":1"));
+
+    Ok(())
+}
+
+#[test]
+fn schema_v1_migrates_cleanly_to_v2_on_import() -> Result<(), CoreError> {
+    let v1_json = r#"{
+        "schema_version": 1,
+        "global_paused": false,
+        "watched_folders": [
+            {
+                "id": "dl",
+                "name": "Downloads",
+                "path": "C:\\Users\\Alice\\Downloads",
+                "enabled": true,
+                "recursive": false
+            }
+        ],
+        "rules": []
+    }"#;
+    let imported = import_rules_json(v1_json)?;
+    assert_eq!(imported.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(imported.organization.mode, OrganizationMode::ManualRules);
+    assert_eq!(imported.organization.categories.len(), 10);
+    assert_eq!(imported.debounce_ms, 400);
+    assert!(imported.confirm_before_apply);
+    Ok(())
+}
+
+#[test]
+fn exclusions_block_outside_paths_and_filter_files_dirs_and_globs() -> Result<(), CoreError> {
+    let bad_outside = RulesConfig {
+        watched_folders: vec![WatchedFolder {
+            exclusions: vec![ExclusionEntry {
+                id: "bad1".to_owned(),
+                kind: ExclusionKind::File,
+                pattern: r"D:\Other\secret.pdf".to_owned(),
+            }],
+            ..folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true)
+        }],
+        ..RulesConfig::default()
+    };
+    assert!(matches!(
+        validate_config(&bad_outside),
+        Err(CoreError::InvalidExclusion { .. })
+    ));
+
+    let bad_traversal = RulesConfig {
+        watched_folders: vec![WatchedFolder {
+            exclusions: vec![ExclusionEntry {
+                id: "bad2".to_owned(),
+                kind: ExclusionKind::Directory,
+                pattern: r"..\Other".to_owned(),
+            }],
+            ..folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true)
+        }],
+        ..RulesConfig::default()
+    };
+    assert!(matches!(
+        validate_config(&bad_traversal),
+        Err(CoreError::InvalidExclusion { .. })
+    ));
+
+    let f = WatchedFolder {
+        exclusions: vec![
+            ExclusionEntry {
+                id: "ex_file".to_owned(),
+                kind: ExclusionKind::File,
+                pattern: r"important.txt".to_owned(),
+            },
+            ExclusionEntry {
+                id: "ex_dir".to_owned(),
+                kind: ExclusionKind::Directory,
+                pattern: r"Keep".to_owned(),
+            },
+        ],
+        ..folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true)
+    };
+    let config = RulesConfig {
+        global_exclusions: vec![ExclusionEntry {
+            id: "ex_glob".to_owned(),
+            kind: ExclusionKind::Glob,
+            pattern: "*.bak".to_owned(),
+        }],
+        organization: OrganizationSettings {
+            mode: OrganizationMode::ByCategory,
+            ..OrganizationSettings::default()
+        },
+        ..cfg(vec![f.clone()], Vec::new())
+    };
+
+    let f_important = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\important.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    let f_kept = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\Keep\notes.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    let f_bak = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\backup.bak"),
+        10,
+        ctx().now_unix_secs,
+    );
+    let f_img = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\photo.png"),
+        10,
+        ctx().now_unix_secs,
+    );
+
+    let report = plan_folder_run(
+        &config,
+        &f,
+        &[f_important, f_kept, f_bak, f_img],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+
+    assert_eq!(report.planned_actions.len(), 1);
+    assert_eq!(
+        report.planned_actions[0].destination_path,
+        Some(PathBuf::from(r"C:\Users\Alice\Inbox\Imágenes\photo.png"))
+    );
+    assert_eq!(report.skipped_files.len(), 3);
+    assert!(report
+        .skipped_files
+        .iter()
+        .all(|s| matches!(s.reason, SkipReason::Excluded { .. })));
+    Ok(())
+}
+
+#[test]
+fn smart_category_date_topic_and_combined_modes_work_deterministically() -> Result<(), CoreError> {
+    let f = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
+    let cat_config = RulesConfig {
+        organization: OrganizationSettings {
+            mode: OrganizationMode::ByCategory,
+            ..OrganizationSettings::default()
+        },
+        ..cfg(vec![f.clone()], Vec::new())
+    };
+
+    let mut pdf_invoice = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\archivo_x.pdf"),
+        100,
+        ctx().now_unix_secs,
+    );
+    pdf_invoice.content_preview =
+        Some("Factura electrónica Nro 1042 IVA incluido total pago transferencia".to_owned());
+
+    let mut docx_study = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\doc_final.docx"),
+        100,
+        ctx().now_unix_secs,
+    );
+    docx_study.content_preview =
+        Some("Apuntes de clase universidad resumen para examen parcial".to_owned());
+
+    let plain_txt = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\leeme.txt"),
+        100,
+        ctx().now_unix_secs,
+    );
+
+    let cat_report = plan_folder_run(
+        &cat_config,
+        &f,
+        &[pdf_invoice, docx_study, plain_txt],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    let cat_dests: Vec<PathBuf> = cat_report
+        .planned_actions
+        .iter()
+        .filter_map(|a| a.destination_path.clone())
+        .collect();
+    assert!(cat_dests.contains(&PathBuf::from(
+        r"C:\Users\Alice\Inbox\Finanzas y Facturas\archivo_x.pdf"
+    )));
+    assert!(cat_dests.contains(&PathBuf::from(
+        r"C:\Users\Alice\Inbox\Estudio y Apuntes\doc_final.docx"
+    )));
+    assert!(cat_dests.contains(&PathBuf::from(r"C:\Users\Alice\Inbox\Documentos\leeme.txt")));
+
+    let date_f = WatchedFolder {
+        organization_override: Some(FolderOrganizationOverride {
+            mode: OrganizationMode::ByDate,
+            combined_pipeline: None,
+            date_format: Some(DateFormatOption::YearSlashMonth),
+            date_criterion: Some(DateCriterion::Created),
+            min_topic_group_size: None,
+            topic_fallback: None,
+        }),
+        ..f.clone()
+    };
+    let date_cfg = cfg(vec![date_f.clone()], Vec::new());
+    let mut created_doc = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\nota.txt"),
+        50,
+        ctx().now_unix_secs,
+    );
+    created_doc.created_unix_secs = 1_736_899_200;
+    let already_sorted = FileSnapshot {
+        created_unix_secs: 1_736_899_200,
+        ..FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\2025\01\ya_organizado.txt"),
+            50,
+            ctx().now_unix_secs,
+        )
+    };
+    let date_report = plan_folder_run(
+        &date_cfg,
+        &date_f,
+        &[created_doc, already_sorted],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert_eq!(date_report.planned_actions.len(), 1);
+    assert_eq!(
+        date_report.planned_actions[0].destination_path,
+        Some(PathBuf::from(r"C:\Users\Alice\Inbox\2025\01\nota.txt"))
+    );
+    assert_eq!(
+        date_report.skipped_files[0].reason,
+        SkipReason::DestinationUnchanged
+    );
+
+    let topic_cfg = RulesConfig {
+        organization: OrganizationSettings {
+            mode: OrganizationMode::Combined,
+            combined_pipeline: CombinedPipeline::ManualThenTopic,
+            min_topic_group_size: 3,
+            topic_fallback: TopicFallbackStrategy::LeaveUntouched,
+            ..OrganizationSettings::default()
+        },
+        ..cfg(
+            vec![f.clone()],
+            vec![rule(
+                "zip_rule",
+                1,
+                vec![Condition::Extension {
+                    values: vec!["zip".to_owned()],
+                    negate: false,
+                }],
+                RuleAction::Move {
+                    destination_dir: PathBuf::from(r"D:\Zips"),
+                    rename_template: None,
+                },
+            )],
+        )
+    };
+
+    let mut t1 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\a1.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    t1.content_preview =
+        Some("Energía fotovoltaica y paneles de astronomía? No, fotovoltaica solar".to_owned());
+    let mut t2 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\a2.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    t2.content_preview =
+        Some("Instalación fotovoltaica residencial de potencia eléctrica".to_owned());
+    let mut t3 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\a3.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    t3.content_preview = Some("Mantenimiento fotovoltaica e inversor híbrido".to_owned());
+    let mut solo = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\receta.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    solo.content_preview = Some("Ingredientes de paella valenciana tradicional".to_owned());
+    let archive = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\pack.zip"),
+        10,
+        ctx().now_unix_secs,
+    );
+
+    let topic_report = plan_folder_run(
+        &topic_cfg,
+        &f,
+        &[t1, t2, t3, solo, archive],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert_eq!(topic_report.planned_actions.len(), 4);
+    assert!(topic_report.planned_actions.iter().any(|a| {
+        a.source_path == Path::new(r"C:\Users\Alice\Inbox\pack.zip")
+            && a.destination_path == Some(PathBuf::from(r"D:\Zips\pack.zip"))
+    }));
+    let solar_moves: Vec<_> = topic_report
+        .planned_actions
+        .iter()
+        .filter(|a| {
+            a.destination_path
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().contains("Fotovoltaica"))
+        })
+        .collect();
+    assert_eq!(solar_moves.len(), 3);
+    assert_eq!(topic_report.skipped_files.len(), 1);
+    assert_eq!(
+        topic_report.skipped_files[0].reason,
+        SkipReason::NoMatchingRule
+    );
+
+    Ok(())
+}
+
+#[test]
+fn smart_recursive_rescan_never_nests_and_topic_folder_names_are_sanitized() -> Result<(), CoreError>
+{
+    let cleaned = sanitize_folder_segment("  Tema:<Invalido>?*\\..  ", "Tema");
+    assert_eq!(cleaned, "TemaInvalido");
+    assert!(validate_windows_filename_str(&cleaned).is_ok());
+
+    let overlong = sanitize_folder_segment(&"a".repeat(80), "Tema");
+    assert_eq!(overlong.chars().count(), 48);
+
+    for reserved in [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "prn", "aux.",
+    ] {
+        let safe = sanitize_folder_segment(reserved, "Tema");
+        assert!(safe.starts_with("Tema "));
+        assert!(validate_windows_filename_str(&safe).is_ok());
+    }
+
+    let root = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
+    let very_long_topic = "superdocumentacionarquitectonicainternacionalcompleta2026";
+
+    let mut d1 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\doc1.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    d1.content_preview = Some(format!("{very_long_topic} {very_long_topic} astronomia"));
+    let mut d2 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\doc2.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    d2.content_preview = Some(format!("{very_long_topic} {very_long_topic}"));
+
+    let long_topic_cfg = RulesConfig {
+        organization: OrganizationSettings {
+            mode: OrganizationMode::ByTopicCluster,
+            min_topic_group_size: 2,
+            ..OrganizationSettings::default()
+        },
+        ..cfg(vec![root.clone()], Vec::new())
+    };
+    let first_pass = plan_folder_run(
+        &long_topic_cfg,
+        &root,
+        &[d1, d2],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert_eq!(first_pass.planned_actions.len(), 2);
+    let moved_p1 = first_pass.planned_actions[0]
+        .destination_path
+        .clone()
+        .ok_or(CoreError::EmptyRuleId)?;
+    let moved_p2 = first_pass.planned_actions[1]
+        .destination_path
+        .clone()
+        .ok_or(CoreError::EmptyRuleId)?;
+    let topic_dir_name = moved_p1
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .ok_or(CoreError::EmptyRuleId)?;
+    assert_eq!(topic_dir_name.chars().count(), 48);
+
+    let mut moved_snap_1 = FileSnapshot::from_path(moved_p1, 10, ctx().now_unix_secs);
+    moved_snap_1.content_preview = Some(format!("{very_long_topic} {very_long_topic} astronomia"));
+    let mut moved_snap_2 = FileSnapshot::from_path(moved_p2, 10, ctx().now_unix_secs);
+    moved_snap_2.content_preview = Some(format!("{very_long_topic} {very_long_topic}"));
+
+    let second_pass_topic = plan_folder_run(
+        &long_topic_cfg,
+        &root,
+        &[moved_snap_1, moved_snap_2],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert!(second_pass_topic.planned_actions.is_empty());
+    assert_eq!(second_pass_topic.skipped_files.len(), 2);
+    assert!(second_pass_topic
+        .skipped_files
+        .iter()
+        .all(|s| s.reason == SkipReason::DestinationUnchanged));
+
+    let mut r1 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\r1.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    r1.content_preview = Some("aux aux".to_owned());
+    let mut r2 = FileSnapshot::from_path(
+        PathBuf::from(r"C:\Users\Alice\Inbox\r2.txt"),
+        10,
+        ctx().now_unix_secs,
+    );
+    r2.content_preview = Some("aux aux".to_owned());
+    let reserved_pass = plan_folder_run(
+        &long_topic_cfg,
+        &root,
+        &[r1, r2],
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert_eq!(
+        reserved_pass.planned_actions[0].destination_path,
+        Some(PathBuf::from(r"C:\Users\Alice\Inbox\Tema Aux\r1.txt"))
+    );
+
+    let modes_to_check = [
+        (
+            OrganizationMode::ByCategory,
+            CombinedPipeline::ManualThenCategory,
+        ),
+        (OrganizationMode::ByDate, CombinedPipeline::ManualThenDate),
+        (
+            OrganizationMode::Combined,
+            CombinedPipeline::CategoryThenDate,
+        ),
+        (OrganizationMode::Combined, CombinedPipeline::TopicThenDate),
+    ];
+    for (mode, pipeline) in modes_to_check {
+        let mode_cfg = RulesConfig {
+            organization: OrganizationSettings {
+                mode,
+                combined_pipeline: pipeline,
+                date_format: DateFormatOption::YearMonth,
+                min_topic_group_size: 2,
+                ..OrganizationSettings::default()
+            },
+            ..cfg(vec![root.clone()], Vec::new())
+        };
+        let s1 = FileSnapshot {
+            content_preview: Some("reporte astronomia finanzas".to_owned()),
+            ..FileSnapshot::from_path(
+                PathBuf::from(r"C:\Users\Alice\Inbox\f1.pdf"),
+                10,
+                ctx().now_unix_secs,
+            )
+        };
+        let s2 = FileSnapshot {
+            content_preview: Some("reporte astronomia finanzas".to_owned()),
+            ..FileSnapshot::from_path(
+                PathBuf::from(r"C:\Users\Alice\Inbox\f2.pdf"),
+                10,
+                ctx().now_unix_secs,
+            )
+        };
+        let pass1 = plan_folder_run(
+            &mode_cfg,
+            &root,
+            &[s1, s2],
+            no_existing_paths,
+            ctx(),
+            SimulationOptions::dry_run(),
+        )?;
+        assert_eq!(pass1.planned_actions.len(), 2);
+        let moved_again: Vec<FileSnapshot> = pass1
+            .planned_actions
+            .iter()
+            .filter_map(|a| a.destination_path.clone())
+            .map(|p| FileSnapshot {
+                content_preview: Some("reporte astronomia finanzas".to_owned()),
+                ..FileSnapshot::from_path(p, 10, ctx().now_unix_secs)
+            })
+            .collect();
+        let pass2 = plan_folder_run(
+            &mode_cfg,
+            &root,
+            &moved_again,
+            no_existing_paths,
+            ctx(),
+            SimulationOptions::dry_run(),
+        )?;
+        assert!(pass2.planned_actions.is_empty());
+        assert_eq!(pass2.skipped_files.len(), 2);
+        assert!(pass2
+            .skipped_files
+            .iter()
+            .all(|s| s.reason == SkipReason::DestinationUnchanged));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn schema_v1_and_v2_migrate_cleanly_to_v3_with_ai_defaults() -> Result<(), CoreError> {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    let v2_json = r#"{
+        "schema_version": 2,
+        "global_paused": false,
+        "confirm_before_apply": true,
+        "debounce_ms": 500,
+        "watched_folders": [
+            {
+                "id": "dl",
+                "name": "Downloads",
+                "path": "C:\\Users\\Alice\\Downloads",
+                "enabled": true,
+                "recursive": true,
+                "exclusions": []
+            }
+        ],
+        "rules": [],
+        "organization": {
+            "mode": "by_category"
+        }
+    }"#;
+
+    let imported = import_rules_json(v2_json)?;
+    assert_eq!(imported.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(imported.ai, AiSettings::default());
+    assert_eq!(imported.ignored_update_version, None);
+    assert_eq!(imported.organization.mode, OrganizationMode::ByCategory);
+    Ok(())
+}
+
+#[test]
+fn ai_settings_validation_checks_bounds_and_provider_urls() -> Result<(), CoreError> {
+    let base_folder = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
+
+    let mut invalid_chars = cfg(vec![base_folder.clone()], Vec::new());
+    invalid_chars.ai.max_chars_per_file = 100;
+    assert!(matches!(
+        validate_config(&invalid_chars),
+        Err(CoreError::InvalidAiConfig { .. })
+    ));
+
+    let mut invalid_batch = cfg(vec![base_folder.clone()], Vec::new());
+    invalid_batch.ai.max_files_per_batch = 61;
+    assert!(matches!(
+        validate_config(&invalid_batch),
+        Err(CoreError::InvalidAiConfig { .. })
+    ));
+
+    let mut invalid_timeout = cfg(vec![base_folder.clone()], Vec::new());
+    invalid_timeout.ai.timeout_secs = 4;
+    assert!(matches!(
+        validate_config(&invalid_timeout),
+        Err(CoreError::InvalidAiConfig { .. })
+    ));
+
+    let mut compat_missing_url = cfg(vec![base_folder.clone()], Vec::new());
+    compat_missing_url.ai.enabled = true;
+    compat_missing_url.ai.primary_provider = AiProviderConfig {
+        provider_kind: AiProviderKind::OpenAiCompatible,
+        base_url: "   ".to_owned(),
+        model: "qwen2.5:7b".to_owned(),
+        custom_instructions: String::new(),
+    };
+    assert!(matches!(
+        validate_config(&compat_missing_url),
+        Err(CoreError::InvalidAiConfig { .. })
+    ));
+
+    let mut bad_scheme = cfg(vec![base_folder.clone()], Vec::new());
+    bad_scheme.ai.primary_provider.base_url = "ftp://localhost:11434".to_owned();
+    assert!(matches!(
+        validate_config(&bad_scheme),
+        Err(CoreError::InvalidAiConfig { .. })
+    ));
+
+    let mut valid_dual = cfg(vec![base_folder], Vec::new());
+    valid_dual.ai = AiSettings {
+        enabled: true,
+        pipeline_mode: AiPipelineMode::DualStage,
+        primary_provider: AiProviderConfig {
+            provider_kind: AiProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            model: "qwen2.5:7b".to_owned(),
+            custom_instructions: "Analizar".to_owned(),
+        },
+        secondary_provider: Some(AiProviderConfig {
+            provider_kind: AiProviderKind::Gemini,
+            base_url: "https://generativelanguage.googleapis.com".to_owned(),
+            model: "gemini-2.5-flash".to_owned(),
+            custom_instructions: "Clasificar".to_owned(),
+        }),
+        send_document_content: true,
+        max_chars_per_file: 2000,
+        max_files_per_batch: 25,
+        allow_auto_watcher_ai: false,
+        timeout_secs: 45,
+    };
+    validate_config(&valid_dual)?;
+    Ok(())
+}
+
+#[test]
+fn select_files_for_ai_filters_exclusions_manual_matches_and_batch_limit() -> Result<(), CoreError>
+{
+    let mut root = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
+    root.exclusions = vec![ExclusionEntry {
+        id: "ex1".to_owned(),
+        kind: ExclusionKind::Glob,
+        pattern: "*.secret".to_owned(),
+    }];
+
+    let manual_png_rule = Rule {
+        id: "r_png".to_owned(),
+        name: "Mover PNG".to_owned(),
+        enabled: true,
+        priority: 1,
+        stop_on_match: true,
+        match_mode: MatchMode::And,
+        folder_ids: vec!["inbox".to_owned()],
+        conditions: vec![Condition::Extension {
+            values: vec!["png".to_owned()],
+            negate: false,
+        }],
+        action: RuleAction::Move {
+            destination_dir: PathBuf::from(r"C:\Users\Alice\Pictures"),
+            rename_template: None,
+        },
+    };
+
+    let mut config = cfg(vec![root.clone()], vec![manual_png_rule]);
+    config.organization = OrganizationSettings {
+        mode: OrganizationMode::Combined,
+        combined_pipeline: CombinedPipeline::ManualThenAi,
+        ..OrganizationSettings::default()
+    };
+    config.ai.enabled = true;
+    config.ai.max_files_per_batch = 2;
+
+    let files = vec![
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\photo.png"),
+            10,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\private.secret"),
+            10,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\invoice1.pdf"),
+            10,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\invoice2.pdf"),
+            10,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\invoice3.pdf"),
+            10,
+            ctx().now_unix_secs,
+        ),
+    ];
+
+    let selected = select_files_for_ai(
+        &config,
+        &root,
+        &files,
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[0].path,
+        PathBuf::from(r"C:\Users\Alice\Inbox\invoice1.pdf")
+    );
+    assert_eq!(
+        selected[1].path,
+        PathBuf::from(r"C:\Users\Alice\Inbox\invoice2.pdf")
+    );
+    Ok(())
+}
+
+#[test]
+fn plan_folder_with_ai_proposals_sanitizes_and_blocks_malicious_targets() -> Result<(), CoreError> {
+    let root = folder("inbox", "Inbox", r"C:\Users\Alice\Inbox", true);
+    let mut config = cfg(vec![root.clone()], Vec::new());
+    config.organization = OrganizationSettings {
+        mode: OrganizationMode::AiOrganized,
+        ..OrganizationSettings::default()
+    };
+    config.ai.enabled = true;
+
+    let files = vec![
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\scan01.pdf"),
+            100,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\bad_rel.pdf"),
+            100,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\bad_abs.pdf"),
+            100,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\bad_reserved.pdf"),
+            100,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\bad_spoof.pdf"),
+            100,
+            ctx().now_unix_secs,
+        ),
+        FileSnapshot::from_path(
+            PathBuf::from(r"C:\Users\Alice\Inbox\Notes"),
+            100,
+            ctx().now_unix_secs,
+        ),
+    ];
+
+    let proposals = vec![
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\scan01.pdf"),
+            target_subfolder: "Finanzas/2026".to_owned(),
+            suggested_filename: Some("Factura Luz".to_owned()),
+            reason: "Recibo eléctrico".to_owned(),
+        },
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\bad_rel.pdf"),
+            target_subfolder: r"..\..\Windows".to_owned(),
+            suggested_filename: None,
+            reason: "Traversal".to_owned(),
+        },
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\bad_abs.pdf"),
+            target_subfolder: r"C:\Windows\System32".to_owned(),
+            suggested_filename: None,
+            reason: "Absolute".to_owned(),
+        },
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\bad_reserved.pdf"),
+            target_subfolder: "Documentos".to_owned(),
+            suggested_filename: Some("CON.pdf".to_owned()),
+            reason: "Reserved".to_owned(),
+        },
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\bad_spoof.pdf"),
+            target_subfolder: "Documentos".to_owned(),
+            suggested_filename: Some("malware.exe".to_owned()),
+            reason: "Spoof".to_owned(),
+        },
+        AiProposalItem {
+            source_path: PathBuf::from(r"C:\Users\Alice\Inbox\Notes"),
+            target_subfolder: "Documentos".to_owned(),
+            suggested_filename: Some("trojan.exe".to_owned()),
+            reason: "SpoofNoExt".to_owned(),
+        },
+    ];
+
+    let report = plan_folder_with_ai_proposals(
+        &config,
+        &root,
+        &files,
+        &proposals,
+        no_existing_paths,
+        ctx(),
+        SimulationOptions::dry_run(),
+    )?;
+
+    assert_eq!(report.planned_actions.len(), 1);
+    assert_eq!(
+        report.planned_actions[0].destination_path,
+        Some(PathBuf::from(
+            r"C:\Users\Alice\Inbox\Finanzas\2026\Factura Luz.pdf"
+        ))
+    );
+    assert_eq!(
+        report.planned_actions[0].reason_label.as_deref(),
+        Some("IA: Recibo eléctrico")
+    );
+    assert_eq!(report.skipped_files.len(), 5);
+    assert!(report
+        .skipped_files
+        .iter()
+        .all(|s| matches!(s.reason, SkipReason::BlockedDestination { .. })));
 
     Ok(())
 }

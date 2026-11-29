@@ -5,16 +5,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keplerfile_core::{
-    resolve_collision, validate_file_safety, FileSnapshot, NormalizedWindowsPath, WatchedFolder,
+    resolve_collision, validate_file_safety, ExclusionEntry, ExclusionMatcher, FileSnapshot,
+    NormalizedWindowsPath, WatchedFolder,
 };
 use uuid::Uuid;
 
+use crate::content::{extract_file_content_preview, ContentExtractOptions};
 use crate::echo::EchoSuppressor;
 use crate::error::EngineError;
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_ATOMIC_MOVE_COLLISION_RETRIES: usize = 64;
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_READONLY_FLAG: u32 = 0x0000_0001;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN_FLAG: u32 = 0x0000_0002;
 #[cfg(windows)]
@@ -137,6 +141,7 @@ pub fn snapshot_file(
     let is_dir = metadata.is_dir();
     let size_bytes = metadata.len();
     let modified_unix_secs = system_time_to_unix_secs(metadata.modified().ok());
+    let created_unix_secs = system_time_to_unix_secs(metadata.created().ok());
     let file_name = path
         .file_name()
         .map(OsStr::to_os_string)
@@ -150,13 +155,47 @@ pub fn snapshot_file(
         relative_path,
         size_bytes,
         modified_unix_secs,
+        created_unix_secs,
         is_dir,
         is_symlink,
         is_reparse_point,
+        content_preview: None,
     }))
 }
 
+pub fn snapshot_file_with_content(
+    path: &Path,
+    folder_root: Option<&Path>,
+    extract_options: Option<ContentExtractOptions>,
+) -> Result<Option<FileSnapshot>, EngineError> {
+    let Some(mut snap) = snapshot_file(path, folder_root)? else {
+        return Ok(None);
+    };
+    if let Some(opts) = extract_options {
+        if opts.enabled && !snap.is_dir && !snap.is_symlink && !snap.is_reparse_point {
+            snap.content_preview = extract_file_content_preview(path, snap.size_bytes, opts)?;
+        }
+    }
+    Ok(Some(snap))
+}
+
 pub fn scan_folder_snapshots(folder: &WatchedFolder) -> Result<Vec<FileSnapshot>, EngineError> {
+    scan_folder_snapshots_with_options(
+        folder,
+        &[],
+        ContentExtractOptions {
+            enabled: false,
+            max_content_scan_mb: 15,
+        },
+    )
+}
+
+pub fn scan_folder_snapshots_with_options(
+    folder: &WatchedFolder,
+    global_exclusions: &[ExclusionEntry],
+    extract_options: ContentExtractOptions,
+) -> Result<Vec<FileSnapshot>, EngineError> {
+    let exclusion_matcher = ExclusionMatcher::compile(folder, global_exclusions)?;
     let mut snapshots = Vec::new();
     let mut pending_dirs = vec![folder.path.clone()];
 
@@ -180,15 +219,28 @@ pub fn scan_folder_snapshots(folder: &WatchedFolder) -> Result<Vec<FileSnapshot>
                 source,
             })?;
             let entry_path = entry.path();
-            let Some(snap) = snapshot_file(&entry_path, Some(&folder.path))? else {
+            let Some(mut snap) = snapshot_file(&entry_path, Some(&folder.path))? else {
                 continue;
             };
 
             if snap.is_dir {
+                if exclusion_matcher.matches_directory(&entry_path, snap.relative_path.as_deref()) {
+                    snapshots.push(snap);
+                    continue;
+                }
                 if folder.recursive && !snap.is_symlink && !snap.is_reparse_point {
                     pending_dirs.push(entry_path);
                 }
                 continue;
+            }
+
+            if !snap.is_symlink
+                && !snap.is_reparse_point
+                && extract_options.enabled
+                && !exclusion_matcher.matches_file(&snap.path, snap.relative_path.as_deref())
+            {
+                snap.content_preview =
+                    extract_file_content_preview(&snap.path, snap.size_bytes, extract_options)?;
             }
 
             snapshots.push(snap);
@@ -294,11 +346,12 @@ pub fn move_file_exact_no_collision(
         });
     }
 
-    let dest_parent = exact_dest.parent().ok_or_else(|| {
-        keplerfile_core::CoreError::MissingParentDirectory {
-            path: exact_dest.to_path_buf(),
-        }
-    })?;
+    let dest_parent =
+        exact_dest
+            .parent()
+            .ok_or_else(|| keplerfile_core::CoreError::MissingParentDirectory {
+                path: exact_dest.to_path_buf(),
+            })?;
     fs::create_dir_all(dest_parent).map_err(|err| EngineError::Io {
         context: "creating parent directory for undo".to_owned(),
         path: dest_parent.to_path_buf(),
@@ -609,26 +662,52 @@ fn create_hidden_temp_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn cleanup_internal_temp_file(temp_path: &Path) {
+pub(crate) fn cleanup_internal_temp_file(temp_path: &Path) {
     let _ = fs::remove_file(temp_path);
 }
 
-fn remove_transferred_source(source: &Path, echo: Option<&EchoSuppressor>) -> Result<(), EngineError> {
+fn remove_transferred_source(
+    source: &Path,
+    echo: Option<&EchoSuppressor>,
+) -> Result<(), EngineError> {
     if let Some(suppressor) = echo {
         suppressor.record(source);
     }
-    if let Ok(meta) = fs::symlink_metadata(source) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(source, perms);
-        }
-    }
+    clear_readonly_attribute(source);
     fs::remove_file(source).map_err(|err| EngineError::Io {
         context: "removing source file after verified cross-volume transfer".to_owned(),
         path: source.to_path_buf(),
         source: err,
     })
+}
+
+fn clear_readonly_attribute(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let attrs = raw_windows_attributes(&meta);
+            if (attrs & FILE_ATTRIBUTE_READONLY_FLAG) != 0 {
+                let updated = attrs & !FILE_ATTRIBUTE_READONLY_FLAG;
+                let final_attrs = if updated == 0 {
+                    FILE_ATTRIBUTE_NORMAL_FLAG
+                } else {
+                    updated
+                };
+                let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+                wide.push(0);
+                unsafe {
+                    let _ = SetFileAttributesW(wide.as_ptr(), final_attrs);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 fn is_case_only_same_path(a: &Path, b: &Path) -> bool {

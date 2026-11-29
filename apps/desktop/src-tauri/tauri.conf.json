@@ -1,0 +1,50 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "KeplerFile",
+  "version": "1.2.0",
+  "identifier": "org.keplerfile.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis", "msi"],
+    "shortDescription": "Organizador automático de carpetas para Windows",
+    "longDescription": "Organizador automático de carpetas open source para Windows 10 y Windows 11 con validación sin ciclos, modo IA opcional, simulación Dry-Run e historial transaccional con Deshacer.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh",
+        "languages": ["Spanish", "English"],
+        "displayLanguageSelector": false
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "windows": {
+        "installMode": "passive"
+      },
+      "endpoints": [
+        "https://github.com/LuferOS/KeplerFile/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUzQ0ExQkVFRUZDNjJGMTQKUldRVUw4YnY3aHZLNDQvTGFJMVJRR2RyZXowVm1WU2FRV3MzbGJibUo5cWQ4Ty9aZmlWVU9OTnYK"
+    }
+  }
+}

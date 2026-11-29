@@ -109,6 +109,19 @@ pub enum CoreError {
         reason: String,
     },
 
+    #[error("invalid exclusion in {context} ('{pattern}'): {reason}")]
+    InvalidExclusion {
+        context: String,
+        pattern: String,
+        reason: String,
+    },
+
+    #[error("invalid organization setting: {reason}")]
+    InvalidOrganizationConfig { reason: String },
+
+    #[error("invalid AI configuration: {reason}")]
+    InvalidAiConfig { reason: String },
+
     #[error("destination path '{path}' has no valid parent directory")]
     MissingParentDirectory { path: PathBuf },
 
