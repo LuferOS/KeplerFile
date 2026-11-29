@@ -102,6 +102,7 @@ pub fn run() {
             commands::undo_batch,
             commands::reveal_in_explorer,
             commands::open_data_dir,
+            commands::open_external_url,
             commands::get_autostart_enabled,
             commands::set_autostart_enabled,
             commands::set_ai_api_key,

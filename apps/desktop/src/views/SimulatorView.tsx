@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FlaskConical,
+  Loader2,
   Play,
   ShieldBan,
   ShieldCheck,
@@ -16,6 +17,8 @@ import type { DryRunReport, RulesConfig } from "../types/ipc";
 import {
   basenameFromPath,
   formatBytes,
+  translateAiPipelineMode,
+  translateAiProviderKind,
   translateOrganizationMode,
   translateSkipReason,
 } from "../utils/format";
@@ -73,11 +76,31 @@ export function SimulatorView({
     void runSimulation(folderToRun);
   }, [autoRunToken]);
 
+  const usesAiInSelection = useMemo(() => {
+    const foldersToCheck =
+      selectedFolderId.length > 0
+        ? config.watched_folders.filter((f) => f.id === selectedFolderId)
+        : config.watched_folders.filter((f) => f.enabled);
+
+    return foldersToCheck.some((folder) => {
+      const mode = folder.organization_override?.mode ?? config.organization.mode;
+      const pipe =
+        folder.organization_override?.combined_pipeline ??
+        config.organization.combined_pipeline;
+      return (
+        mode === "ai_organized" ||
+        (mode === "combined" && pipe === "manual_then_ai")
+      );
+    });
+  }, [config, selectedFolderId]);
+
   const totals = useMemo(() => {
     let scanned = 0;
     let planned = 0;
     let skipped = 0;
     let excluded = 0;
+    let blocked = 0;
+    let noMatch = 0;
     let collisions = 0;
     for (const report of reports) {
       scanned += report.scanned_files;
@@ -86,11 +109,17 @@ export function SimulatorView({
       excluded += report.skipped_files.filter(
         (s) => s.reason.reason === "excluded"
       ).length;
+      blocked += report.skipped_files.filter(
+        (s) => s.reason.reason === "blocked_destination"
+      ).length;
+      noMatch += report.skipped_files.filter(
+        (s) => s.reason.reason === "no_matching_rule"
+      ).length;
       collisions += report.planned_actions.filter(
         (a) => a.collision_resolved
       ).length;
     }
-    return { scanned, planned, skipped, excluded, collisions };
+    return { scanned, planned, skipped, excluded, blocked, noMatch, collisions };
   }, [reports]);
 
   const applyPlannedReports = async () => {
@@ -152,8 +181,18 @@ export function SimulatorView({
             onClick={() => void runSimulation(selectedFolderId)}
             className="inline-flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-700 dark:bg-sky-600 dark:hover:bg-sky-500 px-4 py-2 text-sm font-medium text-white shadow-xs disabled:opacity-50 transition-colors"
           >
-            <FlaskConical className="h-4 w-4" />
-            <span>{running ? "Simulando..." : "Ejecutar simulación"}</span>
+            {running && usesAiInSelection ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <FlaskConical className="h-4 w-4" />
+            )}
+            <span>
+              {running
+                ? usesAiInSelection
+                  ? "Analizando con IA..."
+                  : "Simulando..."
+                : "Ejecutar simulación"}
+            </span>
           </button>
 
           <button
@@ -170,12 +209,29 @@ export function SimulatorView({
         </div>
       </div>
 
+      {running && usesAiInSelection ? (
+        <div
+          role="status"
+          className="flex items-center gap-3 rounded-xl border border-fuchsia-200 dark:border-fuchsia-900/70 bg-fuchsia-50/85 dark:bg-fuchsia-950/45 p-4 text-xs text-fuchsia-950 dark:text-fuchsia-200"
+        >
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fuchsia-600 dark:text-fuchsia-400" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">Analizando documentos con IA...</p>
+            <p className="text-[11px] opacity-90">
+              {translateAiProviderKind(config.ai.primary_provider.provider_kind)} ({config.ai.primary_provider.model}) ·{" "}
+              {translateAiPipelineMode(config.ai.pipeline_mode)} · Límite de {config.ai.max_files_per_batch} archivos por lote (exclusiones filtradas antes de enviar).
+            </p>
+          </div>
+        </div>
+      ) : null}
+
       <div className="flex items-start gap-3 rounded-xl border border-sky-200 dark:border-sky-900/70 bg-sky-50/80 dark:bg-sky-950/40 p-3.5 text-xs text-sky-900 dark:text-sky-200">
         <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
         <p className="leading-relaxed">
           <strong>Modo de solo lectura:</strong> evalúa reglas manuales, modo{" "}
           <strong>{translateOrganizationMode(config.organization.mode)}</strong>
-          {config.organization.enable_content_scan
+          {config.organization.enable_content_scan ||
+          (usesAiInSelection && config.ai.send_document_content)
             ? " y lectura interna de documentos (.txt, .md, .docx, .pdf)"
             : ""}
           , sin modificar archivos reales en disco.
@@ -241,6 +297,9 @@ export function SimulatorView({
                   action.reason_label && action.reason_label.trim().length > 0
                     ? action.reason_label
                     : action.rule_name;
+                const isAiAction =
+                  action.rule_id.startsWith("ai:") ||
+                  reasonBadge.startsWith("IA:");
 
                 return (
                   <div
@@ -270,6 +329,13 @@ export function SimulatorView({
                         </span>
                       )}
                     </div>
+
+                    {isAiAction ? (
+                      <div className="rounded-lg border border-fuchsia-200/80 dark:border-fuchsia-900/60 bg-fuchsia-50/60 dark:bg-fuchsia-950/30 px-3 py-1.5 text-xs text-fuchsia-900 dark:text-fuchsia-200">
+                        <strong className="font-semibold">Motivo de la IA:</strong>{" "}
+                        {reasonBadge.replace(/^IA:\s*/, "")}
+                      </div>
+                    ) : null}
 
                     <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-stretch gap-2.5">
                       <div className="rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/60 px-3 py-2">
@@ -312,7 +378,12 @@ export function SimulatorView({
           >
             <span>
               Elementos omitidos ({totals.skipped}
-              {totals.excluded > 0 ? ` · ${totals.excluded} excluidos` : ""})
+              {totals.excluded > 0 ? ` · ${totals.excluded} excluidos` : ""}
+              {totals.blocked > 0 ? ` · ${totals.blocked} bloqueados` : ""}
+              {usesAiInSelection && totals.noMatch > 0
+                ? ` · ${totals.noMatch} fuera de lote / sin propuesta (máx. ${config.ai.max_files_per_batch}/lote)`
+                : ""}
+              )
             </span>
             {showSkipped ? (
               <ChevronDown className="h-4 w-4 text-slate-500" />

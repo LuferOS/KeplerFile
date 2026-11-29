@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AiKeyStatusDto,
+  AiSettings,
+  AiSlot,
   AppStatusDto,
   BatchExecutionReport,
   BatchUndoReport,
@@ -14,6 +17,8 @@ import type {
   Rule,
   RulesConfig,
   StatusChangedPayload,
+  UpdateCheckResult,
+  UpdateProgressPayload,
 } from "../types/ipc";
 
 export class KeplerClientError extends Error {
@@ -79,9 +84,24 @@ export const keplerApi = {
   undoBatch: (batchId: string) => invokeTyped<BatchUndoReport>("undo_batch", { batchId }),
   revealInExplorer: (path: string) => invokeTyped<void>("reveal_in_explorer", { path }),
   openDataDir: () => invokeTyped<void>("open_data_dir"),
+  openExternalUrl: (url: string) => invokeTyped<void>("open_external_url", { url }),
   getAutostartEnabled: () => invokeTyped<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invokeTyped<boolean>("set_autostart_enabled", { enabled }),
+  setAiApiKey: (slot: AiSlot, apiKey: string) =>
+    invokeTyped<AiKeyStatusDto>("set_ai_api_key", { slot, apiKey }),
+  clearAiApiKey: (slot: AiSlot) => invokeTyped<AiKeyStatusDto>("clear_ai_api_key", { slot }),
+  getAiKeyStatus: (slot: AiSlot) => invokeTyped<AiKeyStatusDto>("get_ai_key_status", { slot }),
+  testAiConnection: (slot: AiSlot, aiSettings?: AiSettings) =>
+    invokeTyped<string>("test_ai_connection", {
+      slot,
+      aiSettings: aiSettings ?? null,
+    }),
+  checkForUpdates: (force: boolean) =>
+    invokeTyped<UpdateCheckResult>("check_for_updates", { force }),
+  ignoreUpdateVersion: (version: string) =>
+    invokeTyped<RulesConfig>("ignore_update_version", { version }),
+  installAvailableUpdate: () => invokeTyped<void>("install_available_update"),
 
   async pickDirectory(
     title = "Seleccionar carpeta",
@@ -142,6 +162,12 @@ export const keplerApi = {
   onOpenDryRun(handler: () => void): Promise<UnlistenFn> {
     return listen("keplerfile://open-dry-run", () => {
       handler();
+    });
+  },
+
+  onUpdateProgress(handler: (payload: UpdateProgressPayload) => void): Promise<UnlistenFn> {
+    return listen<UpdateProgressPayload>("keplerfile://update-progress", (event) => {
+      handler(event.payload);
     });
   },
 };

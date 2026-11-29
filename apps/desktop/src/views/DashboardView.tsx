@@ -17,6 +17,8 @@ import {
   basenameFromPath,
   formatBytes,
   formatUnixTimestamp,
+  translateAiPipelineMode,
+  translateAiProviderKind,
   translateCombinedPipeline,
   translateOrganizationMode,
 } from "../utils/format";
@@ -53,6 +55,9 @@ export function DashboardView({
   const activeRules = config.rules.filter((r) => r.enabled).length;
   const lastFive = recentHistory.slice(0, 5);
   const org = config.organization;
+  const usesAiGlobal =
+    org.mode === "ai_organized" ||
+    (org.mode === "combined" && org.combined_pipeline === "manual_then_ai");
 
   return (
     <div className="space-y-6">
@@ -192,13 +197,30 @@ export function DashboardView({
               ) : null}
             </div>
             <p className="text-xs text-slate-600 dark:text-zinc-400">
-              Lectura interna de documentos (.txt, .md, .docx, .pdf):{" "}
-              <strong className="font-medium text-slate-800 dark:text-zinc-200">
-                {org.enable_content_scan
-                  ? `Activada (hasta ${org.max_content_scan_mb} MB)`
-                  : "Desactivada"}
-              </strong>{" "}
-              · Exclusiones globales: {config.global_exclusions.length}
+              {usesAiGlobal ? (
+                <>
+                  Modo IA:{" "}
+                  <strong className="font-medium text-slate-800 dark:text-zinc-200">
+                    {config.ai.enabled
+                      ? `${translateAiProviderKind(config.ai.primary_provider.provider_kind)} (${config.ai.primary_provider.model}) · ${translateAiPipelineMode(config.ai.pipeline_mode)}`
+                      : "Desactivado en Ajustes"}
+                  </strong>{" "}
+                  · Contenido a IA:{" "}
+                  {config.ai.send_document_content ? "Sí" : "Solo nombres"} ·
+                  Watcher automático:{" "}
+                  {config.ai.allow_auto_watcher_ai ? "Activo" : "Solo manual"}
+                </>
+              ) : (
+                <>
+                  Lectura interna de documentos (.txt, .md, .docx, .pdf):{" "}
+                  <strong className="font-medium text-slate-800 dark:text-zinc-200">
+                    {org.enable_content_scan
+                      ? `Activada (hasta ${org.max_content_scan_mb} MB)`
+                      : "Desactivada"}
+                  </strong>{" "}
+                  · Exclusiones globales: {config.global_exclusions.length}
+                </>
+              )}
             </p>
           </div>
         </div>

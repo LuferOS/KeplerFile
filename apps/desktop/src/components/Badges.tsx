@@ -46,16 +46,19 @@ export function StatusBadge({ status }: { status: HistoryStatus }) {
 }
 
 export function StrategyBadge({ label }: { label: string }) {
+  const isAi = label.startsWith("IA:");
   const isTopic = label.startsWith("Tema:");
   const isCategory = label.startsWith("Categoría:");
   const isDate = label.startsWith("Fecha:");
-  const tone = isTopic
-    ? "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-900"
-    : isCategory
-      ? "bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-900"
-      : isDate
-        ? "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-900"
-        : "bg-slate-100 text-slate-700 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700";
+  const tone = isAi
+    ? "bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 dark:bg-fuchsia-950/60 dark:text-fuchsia-300 dark:border-fuchsia-900"
+    : isTopic
+      ? "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-900"
+      : isCategory
+        ? "bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-900"
+        : isDate
+          ? "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-900"
+          : "bg-slate-100 text-slate-700 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700";
 
   return (
     <span

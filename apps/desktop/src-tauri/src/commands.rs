@@ -532,6 +532,55 @@ pub async fn open_data_dir(state: State<'_, AppState>) -> Result<(), IpcError> {
     spawn_windows_explorer(&target, false)
 }
 
+const ALLOWED_EXTERNAL_URLS: [&str; 4] = [
+    "https://github.com/LuferOS",
+    "https://github.com/LuferOS/KeplerFile",
+    "https://github.com/LuferOS/KeplerFile/issues",
+    "https://wa.me/573118353868",
+];
+
+fn validate_external_url(raw_url: &str) -> Result<&'static str, IpcError> {
+    let trimmed = raw_url.trim();
+    ALLOWED_EXTERNAL_URLS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == trimmed)
+        .ok_or_else(|| {
+            IpcError::new(
+                "URL_NOT_ALLOWED",
+                "La URL externa solicitada no está autorizada en la lista blanca de KeplerFile.",
+            )
+        })
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), IpcError> {
+    let safe_url = validate_external_url(&url)?;
+
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(safe_url)
+            .spawn()
+            .map_err(|err| {
+                IpcError::new(
+                    "EXTERNAL_URL_ERROR",
+                    format!("No se pudo abrir el enlace en el navegador predeterminado: {err}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = safe_url;
+        Err(IpcError::new(
+            "UNSUPPORTED_PLATFORM",
+            "Abrir enlaces externos del navegador solo está disponible en Windows.",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -549,7 +598,9 @@ mod tests {
         HistoryStatus, LockedFileSkipped,
     };
 
-    use super::{build_explorer_select_raw_arg, prepare_explorer_target, AppStatusDto};
+    use super::{
+        build_explorer_select_raw_arg, prepare_explorer_target, validate_external_url, AppStatusDto,
+    };
     use crate::error::IpcError;
     use crate::lifecycle::{HistoryUpdatedPayload, StatusChangedPayload};
     use crate::updater::{UpdateCheckResultDto, UpdateProgressPayload};
@@ -841,6 +892,48 @@ mod tests {
         assert_eq!(
             build_explorer_select_raw_arg(&prepared),
             format!("/select,\"{}\"", prepared.to_string_lossy())
+        );
+
+        assert_eq!(
+            validate_external_url("https://github.com/LuferOS").map_err(|e| e.code),
+            Ok("https://github.com/LuferOS")
+        );
+        assert_eq!(
+            validate_external_url("https://github.com/LuferOS/KeplerFile").map_err(|e| e.code),
+            Ok("https://github.com/LuferOS/KeplerFile")
+        );
+        assert_eq!(
+            validate_external_url("https://github.com/LuferOS/KeplerFile/issues")
+                .map_err(|e| e.code),
+            Ok("https://github.com/LuferOS/KeplerFile/issues")
+        );
+        assert_eq!(
+            validate_external_url("https://wa.me/573118353868").map_err(|e| e.code),
+            Ok("https://wa.me/573118353868")
+        );
+        assert_eq!(
+            validate_external_url("https://evil.example.com")
+                .err()
+                .map(|e| e.code),
+            Some("URL_NOT_ALLOWED".to_owned())
+        );
+        assert_eq!(
+            validate_external_url("http://github.com/LuferOS")
+                .err()
+                .map(|e| e.code),
+            Some("URL_NOT_ALLOWED".to_owned())
+        );
+        assert_eq!(
+            validate_external_url("https://github.com/LuferOS/KeplerFile?foo=bar")
+                .err()
+                .map(|e| e.code),
+            Some("URL_NOT_ALLOWED".to_owned())
+        );
+        assert_eq!(
+            validate_external_url("javascript:alert(1)")
+                .err()
+                .map(|e| e.code),
+            Some("URL_NOT_ALLOWED".to_owned())
         );
 
         Ok(())

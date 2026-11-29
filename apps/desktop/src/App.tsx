@@ -2,12 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { keplerApi, normalizeIpcError } from "./api/kepler";
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost, type ToastMessage } from "./components/ToastHost";
+import { UpdateBanner } from "./components/UpdateBanner";
 import type {
   AppStatusDto,
   HistoryEntry,
   NavTab,
   RulesConfig,
   ThemeMode,
+  UpdateCheckResult,
+  UpdateProgressPayload,
 } from "./types/ipc";
 import { EMPTY_CONFIG } from "./utils/format";
 import { DashboardView } from "./views/DashboardView";
@@ -43,6 +46,11 @@ export default function App() {
   const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
   const [simulatorFolderId, setSimulatorFolderId] = useState<string | null>(null);
   const [simulatorToken, setSimulatorToken] = useState(0);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateBannerVisible, setUpdateBannerVisible] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, "id">) => {
     const id = crypto.randomUUID();
@@ -174,6 +182,28 @@ export default function App() {
         uDryRun();
       } else {
         unlisteners.push(uDryRun);
+      }
+
+      const uUpdateProgress = await keplerApi.onUpdateProgress((payload) => {
+        if (active) {
+          setUpdateProgress(payload);
+        }
+      });
+      if (!active) {
+        uUpdateProgress();
+      } else {
+        unlisteners.push(uUpdateProgress);
+      }
+
+      try {
+        const silentUpdate = await keplerApi.checkForUpdates(false);
+        if (active) {
+          setUpdateResult(silentUpdate);
+          if (silentUpdate.available && !silentUpdate.ignored && silentUpdate.version) {
+            setUpdateBannerVisible(true);
+          }
+        }
+      } catch {
       }
     };
 
@@ -315,6 +345,82 @@ export default function App() {
     setActiveTab("simulator");
   };
 
+  const handleCheckForUpdates = async (force: boolean) => {
+    setCheckingUpdates(true);
+    try {
+      const result = await keplerApi.checkForUpdates(force);
+      setUpdateResult(result);
+      if (result.available && result.version) {
+        if (force || !result.ignored) {
+          setUpdateBannerVisible(true);
+        }
+        if (force) {
+          notifySuccess(
+            `Nueva versión v${result.version} disponible`,
+            "Puedes descargar e instalar la actualización desde el banner superior."
+          );
+        }
+      } else if (force) {
+        setUpdateBannerVisible(false);
+        notifySuccess(
+          "KeplerFile está actualizado",
+          `Ya tienes instalada la versión más reciente (v${result.current_version}).`
+        );
+      }
+    } catch (err) {
+      if (force) {
+        const ipc = normalizeIpcError(err);
+        notifyError(ipc.code, ipc.message);
+      }
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "downloading",
+      downloaded_bytes: 0,
+      total_bytes: null,
+    });
+    try {
+      await keplerApi.installAvailableUpdate();
+    } catch (err) {
+      const ipc = normalizeIpcError(err);
+      notifyError(ipc.code, ipc.message);
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+    }
+  };
+
+  const handleIgnoreUpdateVersion = async (version: string) => {
+    if (!version.trim()) {
+      return;
+    }
+    try {
+      const updated = await keplerApi.ignoreUpdateVersion(version);
+      setConfig(updated);
+      setUpdateBannerVisible(false);
+      setUpdateResult((prev) => (prev ? { ...prev, ignored: true } : prev));
+      notifySuccess("Versión ignorada", `No volveremos a avisar para v${version}.`);
+    } catch (err) {
+      const ipc = normalizeIpcError(err);
+      notifyError(ipc.code, ipc.message);
+    }
+  };
+
+  const handleClearIgnoredUpdate = async () => {
+    await handleSaveConfig(
+      {
+        ...config,
+        ignored_update_version: null,
+      },
+      "Versión ignorada restablecida"
+    );
+    setUpdateResult((prev) => (prev ? { ...prev, ignored: false } : prev));
+  };
+
   return (
     <div className="flex h-screen overflow-hidden bg-[#f3f5f8] dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
       <Sidebar
@@ -331,6 +437,17 @@ export default function App() {
 
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
         <div className="max-w-7xl mx-auto">
+          {updateBannerVisible && updateResult?.available ? (
+            <UpdateBanner
+              update={updateResult}
+              installing={installingUpdate}
+              progress={updateProgress}
+              onInstall={() => void handleInstallUpdate()}
+              onLater={() => setUpdateBannerVisible(false)}
+              onIgnoreVersion={(ver) => void handleIgnoreUpdateVersion(ver)}
+            />
+          ) : null}
+
           {activeTab === "dashboard" ? (
             <DashboardView
               status={status}
@@ -391,6 +508,12 @@ export default function App() {
               status={status}
               config={config}
               theme={theme}
+              updateResult={updateResult}
+              checkingUpdates={checkingUpdates}
+              installingUpdate={installingUpdate}
+              onCheckUpdates={(force) => handleCheckForUpdates(force)}
+              onInstallUpdate={handleInstallUpdate}
+              onClearIgnoredUpdate={handleClearIgnoredUpdate}
               onChangeTheme={setTheme}
               onToggleAutostart={handleToggleAutostart}
               onSaveConfig={handleSaveConfig}

@@ -1,24 +1,39 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   BrainCircuit,
+  Bug,
   Check,
+  Code2,
+  Copy,
   Database,
   Download,
+  ExternalLink,
   FolderOpen,
+  GitBranch,
+  HeartHandshake,
+  MessageCircle,
   Monitor,
   Moon,
   Plus,
   Power,
+  RefreshCw,
+  RotateCcw,
   Save,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Sun,
   Upload,
   X,
 } from "lucide-react";
 import { keplerApi, normalizeIpcError } from "../api/kepler";
+import { AiProviderCard } from "../components/AiProviderCard";
 import { ExclusionKindBadge } from "../components/Badges";
 import type {
+  AiKeyStatusDto,
+  AiProviderConfig,
+  AiSettings,
   AppStatusDto,
   CategoryDefinition,
   CombinedPipeline,
@@ -31,8 +46,12 @@ import type {
   RulesConfig,
   ThemeMode,
   TopicFallbackStrategy,
+  UpdateCheckResult,
 } from "../types/ipc";
 import {
+  APP_VERSION,
+  defaultAiProviderForKind,
+  EXTERNAL_LINKS,
   translateCombinedPipeline,
   translateDateCriterion,
   translateDateFormat,
@@ -40,12 +59,18 @@ import {
   translateTopicFallback,
 } from "../utils/format";
 
-type SettingsTab = "general" | "smart" | "security" | "portability";
+type SettingsTab = "general" | "smart" | "ai" | "security" | "portability";
 
 interface SettingsViewProps {
   status: AppStatusDto | null;
   config: RulesConfig;
   theme: ThemeMode;
+  updateResult: UpdateCheckResult | null;
+  checkingUpdates: boolean;
+  installingUpdate: boolean;
+  onCheckUpdates: (force: boolean) => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+  onClearIgnoredUpdate: () => Promise<void>;
   onChangeTheme: (mode: ThemeMode) => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onSaveConfig: (next: RulesConfig, successTitle: string) => Promise<void>;
@@ -80,9 +105,14 @@ const MODE_OPTIONS: Array<{
     desc: "Detecta términos dominantes compartidos (TF-IDF) y agrupa lotes afines.",
   },
   {
+    id: "ai_organized",
+    title: "Organización con IA",
+    desc: "Usa Gemini, OpenAI o endpoint compatible para clasificar y renombrar archivos.",
+  },
+  {
     id: "combined",
     title: "Modo combinado",
-    desc: "Encadena reglas manuales con categorías, fechas o temas.",
+    desc: "Encadena reglas manuales con categorías, fechas, temas o IA.",
   },
 ];
 
@@ -97,6 +127,12 @@ export function SettingsView({
   status,
   config,
   theme,
+  updateResult,
+  checkingUpdates,
+  installingUpdate,
+  onCheckUpdates,
+  onInstallUpdate,
+  onClearIgnoredUpdate,
   onChangeTheme,
   onToggleAutostart,
   onSaveConfig,
@@ -112,6 +148,9 @@ export function SettingsView({
   const [orgDraft, setOrgDraft] = useState<OrganizationSettings>(
     config.organization
   );
+  const [aiDraft, setAiDraft] = useState<AiSettings>(config.ai);
+  const [primaryKeyStatus, setPrimaryKeyStatus] = useState<AiKeyStatusDto | null>(null);
+  const [secondaryKeyStatus, setSecondaryKeyStatus] = useState<AiKeyStatusDto | null>(null);
   const [globalExclusionsDraft, setGlobalExclusionsDraft] = useState<
     ExclusionEntry[]
   >(config.global_exclusions);
@@ -127,10 +166,32 @@ export function SettingsView({
 
   useEffect(() => {
     setOrgDraft(config.organization);
+    setAiDraft(config.ai);
     setGlobalExclusionsDraft(config.global_exclusions);
     setDebounceMsDraft(config.debounce_ms);
     setConfirmBeforeApplyDraft(config.confirm_before_apply);
   }, [config]);
+
+  useEffect(() => {
+    let active = true;
+    const loadKeys = async () => {
+      try {
+        const [p, s] = await Promise.all([
+          keplerApi.getAiKeyStatus("primary"),
+          keplerApi.getAiKeyStatus("secondary"),
+        ]);
+        if (active) {
+          setPrimaryKeyStatus(p);
+          setSecondaryKeyStatus(s);
+        }
+      } catch {
+      }
+    };
+    void loadKeys();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleImport = async () => {
     setBusyImportExport(true);
@@ -203,6 +264,45 @@ export function SettingsView({
     }
   };
 
+  const handleSaveAiSettings = async () => {
+    setBusySave(true);
+    try {
+      await onSaveConfig(
+        {
+          ...config,
+          ai: aiDraft,
+        },
+        "Configuración de Modo IA guardada"
+      );
+    } finally {
+      setBusySave(false);
+    }
+  };
+
+  const handleOpenExternalLink = async (url: string) => {
+    try {
+      await keplerApi.openExternalUrl(url);
+    } catch (err) {
+      const ipc = normalizeIpcError(err);
+      onNotifyError(ipc.code, ipc.message);
+    }
+  };
+
+  const handleCopyWhatsapp = async () => {
+    try {
+      await navigator.clipboard.writeText(EXTERNAL_LINKS.whatsappDisplay);
+      onNotifySuccess(
+        "Número copiado",
+        `${EXTERNAL_LINKS.whatsappDisplay} copiado al portapapeles.`
+      );
+    } catch {
+      onNotifyError(
+        "CLIPBOARD_ERROR",
+        "No se pudo copiar el número al portapapeles."
+      );
+    }
+  };
+
   const handleSaveSecuritySettings = async () => {
     setBusySave(true);
     try {
@@ -268,6 +368,7 @@ export function SettingsView({
   }> = [
     { id: "general", label: "General y Sistema", icon: Settings2 },
     { id: "smart", label: "Organización Inteligente", icon: BrainCircuit },
+    { id: "ai", label: "Modo IA", icon: Sparkles },
     { id: "security", label: "Exclusiones y Seguridad", icon: ShieldCheck },
     { id: "portability", label: "Portabilidad", icon: Database },
   ];
@@ -431,6 +532,175 @@ export function SettingsView({
               </div>
             </dl>
           </section>
+
+          <section className="rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                  Actualizaciones de KeplerFile
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Versión instalada:{" "}
+                  <strong className="font-mono text-slate-800 dark:text-zinc-200">
+                    v{updateResult?.current_version ?? APP_VERSION}
+                  </strong>
+                  {updateResult?.available && updateResult.version
+                    ? ` · Nueva versión v${updateResult.version} disponible`
+                    : ""}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {config.ignored_update_version ? (
+                  <button
+                    type="button"
+                    disabled={checkingUpdates || installingUpdate}
+                    onClick={() => void onClearIgnoredUpdate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/50 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 transition-colors"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>
+                      Restablecer v{config.ignored_update_version} ignorada
+                    </span>
+                  </button>
+                ) : null}
+
+                {updateResult?.available && updateResult.version ? (
+                  <button
+                    type="button"
+                    disabled={installingUpdate}
+                    onClick={() => void onInstallUpdate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white shadow-xs disabled:opacity-50 transition-colors"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {installingUpdate
+                        ? "Instalando..."
+                        : `Actualizar a v${updateResult.version}`}
+                    </span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  disabled={checkingUpdates || installingUpdate}
+                  onClick={() => void onCheckUpdates(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-3.5 py-2 text-xs font-medium text-white shadow-xs disabled:opacity-50 transition-colors"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {checkingUpdates
+                      ? "Buscando..."
+                      : "Buscar actualizaciones"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="rounded-lg bg-indigo-50 dark:bg-indigo-950/60 p-2 text-indigo-600 dark:text-indigo-400">
+                  <HeartHandshake className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                    Créditos y Contacto
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400">
+                    KeplerFile — Software de código abierto para Windows · v{APP_VERSION}
+                  </p>
+                </div>
+              </div>
+
+              <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-300 self-start sm:self-center">
+                Autor: Luis Fernando Guzmán Niño (LuferOS)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-zinc-100">
+                    <Code2 className="h-4 w-4 text-slate-700 dark:text-zinc-300" />
+                    <span>GitHub oficial</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenExternalLink(EXTERNAL_LINKS.githubProfile)
+                    }
+                    className="inline-flex items-center gap-1 font-mono text-sky-700 dark:text-sky-400 hover:underline"
+                  >
+                    <span>@LuferOS</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenExternalLink(EXTERNAL_LINKS.githubRepo)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors"
+                  >
+                    <GitBranch className="h-3.5 w-3.5" />
+                    <span>Repositorio KeplerFile</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenExternalLink(EXTERNAL_LINKS.githubIssues)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/50 px-3 py-1.5 font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors"
+                  >
+                    <Bug className="h-3.5 w-3.5" />
+                    <span>Reportar un problema (Issues)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-zinc-100">
+                    <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    <span>Contacto directo por WhatsApp</span>
+                  </span>
+                  <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">
+                    {EXTERNAL_LINKS.whatsappDisplay}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenExternalLink(EXTERNAL_LINKS.whatsappUrl)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 font-medium text-white shadow-2xs transition-colors"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>Abrir chat</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyWhatsapp()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copiar número</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       ) : null}
 
@@ -458,7 +728,7 @@ export function SettingsView({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {MODE_OPTIONS.map((opt) => {
                 const selected = orgDraft.mode === opt.id;
                 return (
@@ -534,6 +804,7 @@ export function SettingsView({
                         "manual_then_category",
                         "manual_then_date",
                         "manual_then_topic",
+                        "manual_then_ai",
                         "category_then_date",
                         "topic_then_date",
                         "manual_then_category_date",
@@ -555,6 +826,24 @@ export function SettingsView({
                 </div>
               )}
             </div>
+
+            {(orgDraft.mode === "ai_organized" ||
+              (orgDraft.mode === "combined" &&
+                orgDraft.combined_pipeline === "manual_then_ai")) &&
+            !config.ai.enabled ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/80 dark:bg-amber-950/50 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                <span>
+                  El modo IA está seleccionado, pero el motor de IA aún no está activado ni configurado.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab("ai")}
+                  className="rounded-lg bg-amber-600 hover:bg-amber-700 px-3 py-1 font-medium text-white transition-colors"
+                >
+                  Ir a Modo IA →
+                </button>
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
               <label className="block space-y-1 text-xs">
@@ -769,6 +1058,286 @@ export function SettingsView({
                   </div>
                 );
               })}
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {activeSubTab === "ai" ? (
+        <div className="space-y-5">
+          <div className="flex items-start gap-3 rounded-xl border border-sky-200 dark:border-sky-900/70 bg-sky-50/85 dark:bg-sky-950/45 p-4 text-xs text-sky-900 dark:text-sky-200">
+            <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+            <div className="space-y-1 leading-relaxed">
+              <p className="font-semibold">
+                Transparencia de privacidad y uso de claves BYOK
+              </p>
+              <p>
+                De forma predeterminada solo se envían nombres, extensión y tamaño de archivos{" "}
+                <strong>no excluidos</strong>. Los extractos de documentos únicamente salen si activas la lectura interna para IA, truncados al límite configurado. Tus claves API se guardan cifradas en{" "}
+                <strong>Windows Credential Manager</strong> y nunca en <code>rules.json</code> ni <code>history.db</code>.
+              </p>
+            </div>
+          </div>
+
+          <section className="rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aiDraft.enabled}
+                  onChange={(event) =>
+                    setAiDraft((prev) => ({
+                      ...prev,
+                      enabled: event.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                />
+                <div>
+                  <span className="block text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                    Habilitar organización con IA (BYOK)
+                  </span>
+                  <span className="block text-xs text-slate-500 dark:text-zinc-400">
+                    Compatible con Google Gemini, OpenAI, Ollama local y endpoints OpenAI-compatibles.
+                  </span>
+                </div>
+              </label>
+
+              <button
+                type="button"
+                disabled={busySave}
+                onClick={() => void handleSaveAiSettings()}
+                className="inline-flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-700 px-4 py-2 text-xs font-medium text-white shadow-xs disabled:opacity-50 transition-colors shrink-0"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>Guardar ajustes de IA</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              {(
+                [
+                  {
+                    id: "single_stage",
+                    title: "1 etapa (Rápido y económico)",
+                    desc: "Un único modelo analiza el lote y decide subcarpeta, nombre opcional y motivo en una sola llamada.",
+                  },
+                  {
+                    id: "dual_stage",
+                    title: "2 IAs encadenadas (IA Analista + IA Organizadora)",
+                    desc: "IA 1 extrae resúmenes individuales; IA 2 organiza todo el lote coherente reutilizando subcarpetas existentes.",
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = aiDraft.pipeline_mode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      setAiDraft((prev) => ({
+                        ...prev,
+                        pipeline_mode: opt.id,
+                        secondary_provider:
+                          opt.id === "dual_stage" && !prev.secondary_provider
+                            ? defaultAiProviderForKind("gemini")
+                            : prev.secondary_provider,
+                      }))
+                    }
+                    className={`rounded-xl border p-3.5 text-left transition-all ${
+                      selected
+                        ? "border-sky-400 bg-sky-50/90 dark:border-sky-700 dark:bg-sky-950/60 shadow-2xs"
+                        : "border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/40 hover:bg-slate-100 dark:hover:bg-zinc-800/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                        {opt.title}
+                      </span>
+                      {selected ? (
+                        <Check className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                      ) : null}
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-zinc-400">
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <AiProviderCard
+            title={
+              aiDraft.pipeline_mode === "dual_stage"
+                ? "IA 1 — Analista de documentos"
+                : "IA Principal — Clasificación y organización"
+            }
+            subtitle={
+              aiDraft.pipeline_mode === "dual_stage"
+                ? "Lee archivos o nombres y genera resúmenes estructurados (ideal para modelos locales rápidos o económicos)."
+                : "Procesa nombres o extractos y devuelve directamente las subcarpetas propuestas."
+            }
+            slot="primary"
+            provider={aiDraft.primary_provider}
+            aiDraft={aiDraft}
+            keyStatus={primaryKeyStatus}
+            onChangeProvider={(nextProvider: AiProviderConfig) =>
+              setAiDraft((prev) => ({
+                ...prev,
+                primary_provider: nextProvider,
+              }))
+            }
+            onKeyStatusUpdated={setPrimaryKeyStatus}
+            onNotifySuccess={onNotifySuccess}
+            onNotifyError={onNotifyError}
+          />
+
+          {aiDraft.pipeline_mode === "dual_stage" ? (
+            <AiProviderCard
+              title="IA 2 — Organizadora estratégica"
+              subtitle="Recibe únicamente los resúmenes de la IA 1 junto con las subcarpetas actuales para agrupar el lote."
+              slot="secondary"
+              provider={
+                aiDraft.secondary_provider ?? defaultAiProviderForKind("gemini")
+              }
+              aiDraft={aiDraft}
+              keyStatus={secondaryKeyStatus}
+              onChangeProvider={(nextProvider: AiProviderConfig) =>
+                setAiDraft((prev) => ({
+                  ...prev,
+                  secondary_provider: nextProvider,
+                }))
+              }
+              onKeyStatusUpdated={setSecondaryKeyStatus}
+              onNotifySuccess={onNotifySuccess}
+              onNotifyError={onNotifyError}
+            />
+          ) : null}
+
+          <section className="rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-xs space-y-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              Límites de contexto, costo y ejecución automática
+            </h3>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <label className="flex items-start gap-3 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 p-3.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aiDraft.send_document_content}
+                  onChange={(event) =>
+                    setAiDraft((prev) => ({
+                      ...prev,
+                      send_document_content: event.target.checked,
+                    }))
+                  }
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                />
+                <div>
+                  <span className="block text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                    Enviar lectura interna de documentos a la IA
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-500 dark:text-zinc-400">
+                    Si está desactivado, solo se envían nombres, extensión y tamaño. Si está activo, incluye extractos truncados de .txt, .md, .docx y .pdf.
+                  </span>
+                </div>
+              </label>
+
+              <div className="space-y-2 rounded-lg border border-amber-200/90 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/40 p-3.5">
+                <label className="flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={aiDraft.allow_auto_watcher_ai}
+                    onChange={(event) =>
+                      setAiDraft((prev) => ({
+                        ...prev,
+                        allow_auto_watcher_ai: event.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                  />
+                  <div>
+                    <span className="block text-xs font-semibold text-amber-950 dark:text-amber-200">
+                      Permitir uso automático desde el vigilante en segundo plano
+                    </span>
+                    <span className="mt-0.5 flex items-start gap-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Aviso de costo: al activarlo, cada archivo nuevo detectado consumirá cuota/tokens de tu API automáticamente (si está apagado, la IA solo corre al usar Simular o Ejecutar).
+                      </span>
+                    </span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-700 dark:text-zinc-300">
+                  Máx. caracteres por archivo (200–16000)
+                </span>
+                <input
+                  type="number"
+                  min={200}
+                  max={16000}
+                  step={100}
+                  value={aiDraft.max_chars_per_file}
+                  onChange={(event) => {
+                    const n = Number(event.target.value);
+                    if (Number.isInteger(n) && n >= 200 && n <= 16000) {
+                      setAiDraft((prev) => ({
+                        ...prev,
+                        max_chars_per_file: n,
+                      }));
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 py-2 text-xs text-slate-900 dark:text-zinc-100"
+                />
+              </label>
+
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-700 dark:text-zinc-300">
+                  Máx. archivos por lote (1–60)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={aiDraft.max_files_per_batch}
+                  onChange={(event) => {
+                    const n = Number(event.target.value);
+                    if (Number.isInteger(n) && n >= 1 && n <= 60) {
+                      setAiDraft((prev) => ({
+                        ...prev,
+                        max_files_per_batch: n,
+                      }));
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 py-2 text-xs text-slate-900 dark:text-zinc-100"
+                />
+              </label>
+
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-700 dark:text-zinc-300">
+                  Timeout por llamada en segundos (5–180)
+                </span>
+                <input
+                  type="number"
+                  min={5}
+                  max={180}
+                  value={aiDraft.timeout_secs}
+                  onChange={(event) => {
+                    const n = Number(event.target.value);
+                    if (Number.isInteger(n) && n >= 5 && n <= 180) {
+                      setAiDraft((prev) => ({
+                        ...prev,
+                        timeout_secs: n,
+                      }));
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 py-2 text-xs text-slate-900 dark:text-zinc-100"
+                />
+              </label>
             </div>
           </section>
         </div>

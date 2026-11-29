@@ -1,4 +1,8 @@
 import type {
+  AiPipelineMode,
+  AiProviderConfig,
+  AiProviderKind,
+  AiSettings,
   CombinedPipeline,
   DateCriterion,
   DateFormatOption,
@@ -10,7 +14,56 @@ import type {
   RulesConfig,
   SkipReason,
   TopicFallbackStrategy,
+  UpdateProgressStage,
 } from "../types/ipc";
+
+export const APP_VERSION = "1.2.0";
+
+export const EXTERNAL_LINKS = {
+  githubProfile: "https://github.com/LuferOS",
+  githubRepo: "https://github.com/LuferOS/KeplerFile",
+  githubIssues: "https://github.com/LuferOS/KeplerFile/issues",
+  whatsappUrl: "https://wa.me/573118353868",
+  whatsappDisplay: "3118353868",
+} as const;
+
+export function defaultAiProviderForKind(kind: AiProviderKind): AiProviderConfig {
+  switch (kind) {
+    case "gemini":
+      return {
+        provider_kind: "gemini",
+        base_url: "https://generativelanguage.googleapis.com",
+        model: "gemini-2.5-flash",
+        custom_instructions: "",
+      };
+    case "open_ai":
+      return {
+        provider_kind: "open_ai",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        custom_instructions: "",
+      };
+    case "open_ai_compatible":
+      return {
+        provider_kind: "open_ai_compatible",
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "qwen2.5:7b",
+        custom_instructions: "",
+      };
+  }
+}
+
+export const EMPTY_AI_SETTINGS: AiSettings = {
+  enabled: false,
+  pipeline_mode: "single_stage",
+  primary_provider: defaultAiProviderForKind("gemini"),
+  secondary_provider: null,
+  send_document_content: false,
+  max_chars_per_file: 2000,
+  max_files_per_batch: 25,
+  allow_auto_watcher_ai: false,
+  timeout_secs: 45,
+};
 
 export const EMPTY_ORGANIZATION_SETTINGS: OrganizationSettings = {
   mode: "manual_rules",
@@ -25,12 +78,14 @@ export const EMPTY_ORGANIZATION_SETTINGS: OrganizationSettings = {
 };
 
 export const EMPTY_CONFIG: RulesConfig = {
-  schema_version: 2,
+  schema_version: 3,
   global_paused: false,
   watched_folders: [],
   rules: [],
   global_exclusions: [],
   organization: EMPTY_ORGANIZATION_SETTINGS,
+  ai: EMPTY_AI_SETTINGS,
+  ignored_update_version: null,
   debounce_ms: 400,
   confirm_before_apply: true,
 };
@@ -129,6 +184,8 @@ export function translateOrganizationMode(mode: OrganizationMode): string {
       return "Por fechas";
     case "by_topic_cluster":
       return "Agrupación por tema";
+    case "ai_organized":
+      return "Organización con IA";
     case "combined":
       return "Modo combinado";
   }
@@ -142,6 +199,8 @@ export function translateCombinedPipeline(pipeline: CombinedPipeline): string {
       return "Reglas manuales → Fechas";
     case "manual_then_topic":
       return "Reglas manuales → Tema de documentos";
+    case "manual_then_ai":
+      return "Reglas manuales → IA";
     case "category_then_date":
       return "Categoría → Fecha";
     case "topic_then_date":
@@ -150,6 +209,37 @@ export function translateCombinedPipeline(pipeline: CombinedPipeline): string {
       return "Reglas manuales → Categoría y Fecha";
     case "manual_then_topic_date":
       return "Reglas manuales → Tema y Fecha";
+  }
+}
+
+export function translateAiProviderKind(kind: AiProviderKind): string {
+  switch (kind) {
+    case "gemini":
+      return "Google Gemini";
+    case "open_ai":
+      return "OpenAI";
+    case "open_ai_compatible":
+      return "Compatible / Ollama";
+  }
+}
+
+export function translateAiPipelineMode(mode: AiPipelineMode): string {
+  switch (mode) {
+    case "single_stage":
+      return "1 etapa (Rápido y económico)";
+    case "dual_stage":
+      return "2 IAs encadenadas (Analista + Organizadora)";
+  }
+}
+
+export function translateUpdateStage(stage: UpdateProgressStage): string {
+  switch (stage) {
+    case "downloading":
+      return "Descargando paquete de actualización...";
+    case "verifying":
+      return "Verificando firma criptográfica...";
+    case "installing":
+      return "Ejecutando instalador y cerrando servicios...";
   }
 }
 

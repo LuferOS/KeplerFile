@@ -29,16 +29,66 @@ export type OrganizationMode =
   | "by_category"
   | "by_date"
   | "by_topic_cluster"
+  | "ai_organized"
   | "combined";
 
 export type CombinedPipeline =
   | "manual_then_category"
   | "manual_then_date"
   | "manual_then_topic"
+  | "manual_then_ai"
   | "category_then_date"
   | "topic_then_date"
   | "manual_then_category_date"
   | "manual_then_topic_date";
+
+export type AiProviderKind = "gemini" | "open_ai" | "open_ai_compatible";
+
+export type AiPipelineMode = "single_stage" | "dual_stage";
+
+export type AiSlot = "primary" | "secondary";
+
+export interface AiProviderConfig {
+  provider_kind: AiProviderKind;
+  base_url: string;
+  model: string;
+  custom_instructions: string;
+}
+
+export interface AiSettings {
+  enabled: boolean;
+  pipeline_mode: AiPipelineMode;
+  primary_provider: AiProviderConfig;
+  secondary_provider: AiProviderConfig | null;
+  send_document_content: boolean;
+  max_chars_per_file: number;
+  max_files_per_batch: number;
+  allow_auto_watcher_ai: boolean;
+  timeout_secs: number;
+}
+
+export interface AiKeyStatusDto {
+  slot: AiSlot;
+  has_api_key: boolean;
+  masked_hint: string | null;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  notes: string | null;
+  pub_date: string | null;
+  ignored: boolean;
+}
+
+export type UpdateProgressStage = "downloading" | "verifying" | "installing";
+
+export interface UpdateProgressPayload {
+  stage: UpdateProgressStage;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
 
 export type DateFormatOption = "YYYY" | "YYYY-MM" | "YYYY/MM" | "YYYY/MM/DD";
 
@@ -164,6 +214,8 @@ export interface RulesConfig {
   rules: Rule[];
   global_exclusions: ExclusionEntry[];
   organization: OrganizationSettings;
+  ai: AiSettings;
+  ignored_update_version: string | null;
   debounce_ms: number;
   confirm_before_apply: boolean;
 }

@@ -11,7 +11,7 @@ import {
   Settings,
 } from "lucide-react";
 import type { NavTab, OrganizationMode } from "../types/ipc";
-import { translateOrganizationMode } from "../utils/format";
+import { APP_VERSION, translateOrganizationMode } from "../utils/format";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -177,7 +177,7 @@ export function Sidebar({
 
       {!collapsed ? (
         <div className="px-4 py-3 border-t border-slate-200/80 dark:border-zinc-800 flex items-center justify-between text-[11px] text-slate-500 dark:text-zinc-500">
-          <span>KeplerFile v1.1</span>
+          <span>KeplerFile v{APP_VERSION}</span>
           <span className="font-mono">Esquema {schemaVersion}</span>
         </div>
       ) : null}

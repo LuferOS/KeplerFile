@@ -391,8 +391,13 @@ export function FoldersView({
               localOverride !== null &&
               (localOverride.mode === "by_date" ||
                 (localOverride.mode === "combined" &&
-                  localOverride.combined_pipeline !== "manual_then_category" &&
-                  localOverride.combined_pipeline !== "manual_then_topic"));
+                  (localOverride.combined_pipeline === "manual_then_date" ||
+                    localOverride.combined_pipeline === "category_then_date" ||
+                    localOverride.combined_pipeline === "topic_then_date" ||
+                    localOverride.combined_pipeline ===
+                      "manual_then_category_date" ||
+                    localOverride.combined_pipeline ===
+                      "manual_then_topic_date")));
             const showTopicFields =
               localOverride !== null &&
               (localOverride.mode === "by_topic_cluster" ||
@@ -400,6 +405,13 @@ export function FoldersView({
                   (localOverride.combined_pipeline === "manual_then_topic" ||
                     localOverride.combined_pipeline === "topic_then_date" ||
                     localOverride.combined_pipeline === "manual_then_topic_date")));
+            const effectivePipeline =
+              localOverride?.combined_pipeline ??
+              config.organization.combined_pipeline;
+            const folderUsesAi =
+              effectiveMode === "ai_organized" ||
+              (effectiveMode === "combined" &&
+                effectivePipeline === "manual_then_ai");
 
             return (
               <div
@@ -563,9 +575,16 @@ export function FoldersView({
                           <option value="by_category">Por categorías inteligentes</option>
                           <option value="by_date">Por fechas</option>
                           <option value="by_topic_cluster">Agrupación por tema</option>
+                          <option value="ai_organized">Organización con IA</option>
                           <option value="combined">Modo combinado</option>
                         </select>
                       </div>
+
+                      {folderUsesAi && !config.ai.enabled ? (
+                        <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/80 dark:bg-amber-950/50 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                          Esta carpeta usa IA, pero el Modo IA está desactivado en Ajustes → Modo IA.
+                        </div>
+                      ) : null}
 
                       {localOverride ? (
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3">
@@ -593,6 +612,7 @@ export function FoldersView({
                                     "manual_then_category",
                                     "manual_then_date",
                                     "manual_then_topic",
+                                    "manual_then_ai",
                                     "category_then_date",
                                     "topic_then_date",
                                     "manual_then_category_date",
