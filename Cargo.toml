@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/engine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["KeplerFile Contributors"]
+
+[workspace.dependencies]
+keplerfile-core = { path = "crates/core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+regex = "1.11"
+globset = "0.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
+notify = "8"
+notify-debouncer-full = "0.7"
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros"] }
+trash = "5"
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
