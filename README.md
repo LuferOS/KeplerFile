@@ -194,3 +194,5 @@ Desarrollado por **Luis Fernando Guzmán Niño** ([`@LuferOS`](https://github.co
 
 - Repositorio oficial: [github.com/LuferOS/KeplerFile](https://github.com/LuferOS/KeplerFile)
 - Reporte de bugs y sugerencias: [GitHub Issues](https://github.com/LuferOS/KeplerFile/issues)
+
+patreon: https://www.patreon.com/LUFEROSDEV/posts/invitame-un-cafe-176720495?utm_medium=clipboard_copy&utm_source=copyLink&utm_campaign=postshare_creator&utm_content=join_link
