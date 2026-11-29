@@ -190,7 +190,7 @@ Distribuido bajo licencia **MIT**. Consulta el archivo [`LICENSE`](LICENSE) para
 
 ## Créditos
 
-Desarrollado por **Luis Fernando Guzmán Niño** ([`@LuferOS`](https://github.com/LuferOS)).
+Desarrollado por **Luis Fernando Guzmán Niño** ([`@LuferOS`](https://github.com/LuferOS)) y testeado y mejorado por Calvera Reina ([`@maxifuts`](https://github.com/maxifuts)) .
 
 - Repositorio oficial: [github.com/LuferOS/KeplerFile](https://github.com/LuferOS/KeplerFile)
 - Reporte de bugs y sugerencias: [GitHub Issues](https://github.com/LuferOS/KeplerFile/issues)
